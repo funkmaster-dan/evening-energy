@@ -1,5 +1,6 @@
 """Home Assistant setup checks and history-based dataset date suggestions."""
-from .config import solar_banks
+from collections import Counter
+from .config import FORECAST_HISTORY_MAX_DAYS, solar_banks
 from datetime import timedelta
 import pandas as pd
 import pvlib
@@ -15,7 +16,7 @@ def _timestamp(value):
     return pd.to_datetime(value, utc=True)
 
 
-def _coverage(ha, ids, start, end, period):
+def _coverage(ha, ids, start, end, period, include_times=False):
     if not ids:
         return {}
     try:
@@ -33,14 +34,15 @@ def _coverage(ha, ids, start, end, period):
             # Some valid power sensors have state history but no long-term statistics.
             source = 'state history'
             try:
-                groups = ha.history(entity, start, end)
+                history_start = max(start, end - pd.Timedelta(days=30)) if include_times else start
+                groups = ha.history(entity, history_start, end)
                 pieces = [(_timestamp(row.get('last_updated') or row.get('last_changed')), numeric_value(row))
                           for group in groups for row in group
                           if (row.get('last_updated') or row.get('last_changed'))]
                 if pieces:
                     # States hold between changes; unavailable transitions end coverage.
-                    samples = history_values(pieces, start, end, '5min' if period == '5minute' else '1h')
-                    samples = samples.loc[(samples.index >= start) & (samples.index < end)]
+                    samples = history_values(pieces, history_start, end, '5min' if period == '5minute' else '1h')
+                    samples = samples.loc[(samples.index >= history_start) & (samples.index < end)]
                     times = samples.dropna().index.tolist()
             except Exception:
                 source = 'history unavailable'
@@ -51,7 +53,59 @@ def _coverage(ha, ids, start, end, period):
             'period': period,
             'source': source,
         }
+        if include_times:
+            result[entity]['times'] = set(times)
     return result
+
+
+def forecast_training_window(settings, dataset_id, options, ha=None, now=None):
+    kind = 'load' if dataset_id == 'load' else 'solar'
+    bank = next((bank for bank in solar_banks(settings) if dataset_id == 'solar-'+bank.id), None)
+    if kind == 'solar' and bank is None:
+        raise ValueError('Choose a solar model for the current sensor mode')
+    if not options.entities:
+        return {'reason': 'Select sensors to estimate the training window.'}
+    if not settings.ha_token:
+        return {'reason': 'Connect to Home Assistant for suggested dates.'}
+    now = now if now is not None else pd.Timestamp.now(tz='UTC')
+    end = now.tz_convert(settings.timezone).normalize()
+    start = end - pd.DateOffset(days=FORECAST_HISTORY_MAX_DAYS)
+    if options.mode == 'growing' and options.start_date:
+        start = pd.Timestamp(options.start_date, tz=settings.timezone)
+    if bank and bank.history_start:
+        start = max(start, pd.Timestamp(bank.history_start, tz=settings.timezone))
+    if start >= end:
+        return {'reason': 'Choose a history start on or before the last completed day.'}
+    ids = list(dict.fromkeys(options.entities))
+    coverage = _coverage(ha or HomeAssistant(settings), ids, start, end, 'hour', include_times=True)
+    timestamps = [coverage[entity]['times'] for entity in ids]
+    available = set.intersection(*timestamps) if options.combine == 'sum' else set.union(*timestamps)
+    counts = Counter(hour.tz_convert(settings.timezone).date() for hour in available if start <= hour < end)
+    # Coverage is a preview. Dataset preparation still checks cleaned readings and complete forecast windows.
+    days = sorted(day for day, count in counts.items() if count >= (18 if kind == 'load' else 6))
+    if not days:
+        return {'reason': 'No days with enough readings were found for these sensors.'}
+    first, last = days[0], days[-1]
+    suggested_days = max(11, min(365, (end.date()-first).days))
+    if len(days) >= 11:
+        suggested_days = max(suggested_days, (end.date()-days[-11]).days)
+    result = {'first_date': first.isoformat(), 'suggested_history_days': suggested_days}
+    if options.mode == 'rolling':
+        first = max(first, end.date() - timedelta(days=options.history_days or suggested_days))
+        last = end.date() - timedelta(days=1)
+    elif options.start_date:
+        first = start.date()
+    usable = [day for day in days if day >= first]
+    if len(usable) < 11:
+        return {**result, 'reason': 'Choose a window with at least seven recorded training days and four validation days.'}
+    validation_target = min(56, max(4, (len(usable)+4)//5), len(usable)-7)
+    validation_start = max(usable[-validation_target], last-timedelta(days=55))
+    if sum(day >= validation_start for day in usable) < 4:
+        return {**result, 'reason': 'The latest 56 days need at least four days with enough readings for validation.'}
+    return {**result, 'validation_days': (last-validation_start).days+1, 'dates': {
+        'train_start': first.isoformat(), 'train_end': (validation_start-timedelta(days=1)).isoformat(),
+        'validation_start': validation_start.isoformat(), 'validation_end': last.isoformat(),
+    }}
 
 
 def _suggestion(ids, coverage, now, timezone, validation_days, max_days):

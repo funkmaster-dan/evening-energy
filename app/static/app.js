@@ -167,15 +167,131 @@ function solarValidationNote(m){
  const counts=`${v.unique_daylight_hours??'—'} distinct daylight hours · ${v.unique_target_hours??'—'} distinct total hours · ${v.daytime?.samples??quantile.samples??'—'} daylight forecast/target pairs`;
  return `<div class="info ${!calibration||calibration.status==='uncalibrated'?'warning':''}">${esc(status)}. ${coverage!=null?'Measured daylight P10–P90 coverage: '+fmt(100*coverage,1)+'% (nominal 80%). ':''}${calibration?.independently_selected?'Adjustment options were compared on later development history. ':'The calibration basis is described below. '}Future coverage is not established.</div>${m.history_warning?`<div class="info warning">${esc(m.history_warning)}</div>`:''}<p>${counts}. Repeated forecasts of an hour are not independent measurements.</p><p>${esc(v.chart_basis||'Legacy chart shows a limited validation segment. Retrain for a full-period chart.')}</p><details><summary>Solar validation details</summary><div class="info">Validation replays archived ${esc(v.weather_model||config.weather_model)} forecasts issued at midnight, morning, midday and evening, allowing ${v.publication_buffer_hours??12} hours for weather-run publication. ${v.daily?.windows||0} complete daily totals; 24/48/72h windows: ${[24,48,72].map(h=>v.horizons?.[h]?.windows||0).join(' / ')}. Windows overlap. Positive bias means overprediction. Headline power errors use measured daylight; night zeros are reported separately.</div><p>Point forecast: ${m.point_method?.head==='mean'?'mean / energy model':'hourly median'}. Fitting weather: ${esc(m.weather_basis||'Historical relationship')}. ${esc(calibration?.note||'')}</p><div class="comparison-wrap"><table class="comparison"><thead><tr><th>Lead time</th><th>Daylight coverage</th><th>Above P90</th></tr></thead><tbody>${Object.entries(v.lead_groups||{}).map(([lead,g])=>`<tr><td>${esc(lead)}</td><td>${g.coverage==null?'—':fmt(g.coverage*100,1)+'%'}</td><td>${g.upper_tail==null?'—':fmt(g.upper_tail*100,1)+'%'}</td></tr>`).join('')}</tbody></table></div>${v.all_hours?`<p>All-hours MAE (includes nighttime zeros): ${fmt(v.all_hours.mae,3)} kW.</p>`:''}<details><summary>Selection and target counts</summary><pre>${esc(JSON.stringify({configuration:m.parameters,point_method:m.point_method,uncertainty_calibration:calibration,calibration:m.calibration,counts:m.target_counts_by_stage,configuration_search:m.configuration_search?.map(r=>({configuration:r.configuration,score:r.score,point_method:r.point_method})),weather_ablation:m.weather_ablation},null,2))}</pre></details>${v.skipped?.length?`<p>${v.skipped.length} issue replays skipped because weather or measured targets were incomplete.</p>`:''}</details>`;
 }
+let autoTrainingFormLoaded=false;
+let forecastWindow=null,windowTimer,windowRequest,windowRevision=0;
+let historyEdited=false,startEdited=false;
+
+function savedAutomaticTraining(id){
+ return id==='battery'?config.battery_auto_train_enabled:config.forecast_auto_training?.[id];
+}
+function showTrainingStatus(selector,info){
+ const notes=[];
+ if(info){
+  const localTime=value=>new Date(value).toLocaleString('en-AU',{timeZone:config.timezone});
+  if(info.message&&info.status!=='complete')notes.push(info.message);
+  if(info.last_run)notes.push('Last trained '+localTime(info.last_run)+'.');
+  if(info.next_run)notes.push('Next run '+localTime(info.next_run)+'.');
+ }
+ const status=$(selector),text=notes.join(' ');
+ if(status.textContent!==text)status.textContent=text;
+ status.hidden=!text;
+ status.classList.toggle('warning',Boolean(info&&['failed','interrupted'].includes(info.status)));
+}
+function forecastTrainingOptions(fields,automatic){
+ const mode=automatic?fields.forecast_auto_mode.value:'growing';
+ const history=fields.forecast_auto_history_days,start=fields.forecast_auto_start_date;
+ return {mode,cadence:fields.forecast_auto_cadence.value,entities:selected,combine:fields.combine.value,
+         history_days:automatic&&mode==='rolling'&&historyEdited&&history.validity.valid?history.valueAsNumber:null,
+         start_date:automatic&&mode==='growing'&&startEdited&&start.validity.valid?start.value:null};
+}
+function refreshTrainingWindow(){
+ clearTimeout(windowTimer);
+ windowRequest?.abort();
+ const revision=++windowRevision,id=selectedModelId();
+ forecastWindow=null;
+ if(currentTab!=='datasets'||!id||id==='battery')return;
+ const fields=$('#dataset-form').elements;
+ if(!startEdited)fields.forecast_auto_start_date.value='';
+ const options=forecastTrainingOptions(fields,fields.forecast_auto_enabled.checked);
+ if(!options.entities.length){
+  forecastWindow={reason:'Select sensors to estimate dates.'};
+  renderAutoTraining();
+  return;
+ }
+ renderAutoTraining();
+ windowTimer=setTimeout(async()=>{
+  windowRequest=new AbortController();
+  try{
+   const preview=await api('/training-window/'+encodeURIComponent(id),{
+    method:'POST',body:JSON.stringify(options),signal:windowRequest.signal
+   });
+   if(revision!==windowRevision)return;
+   if(!historyEdited)fields.forecast_auto_history_days.value=preview.suggested_history_days??'';
+   if(!startEdited)fields.forecast_auto_start_date.value=preview.first_date??'';
+   forecastWindow=preview;
+  }catch(error){
+   if(revision!==windowRevision)return;
+   forecastWindow={reason:error.message==='Not Found'
+    ? 'Restart the app to load training window estimates.'
+    : 'Could not estimate dates. '+error.message};
+  }
+  renderAutoTraining();
+ },300);
+}
+function renderAutoTraining(){
+ const fields=$('#dataset-form').elements;
+ const enabled=fields.battery_auto_train_enabled,history=fields.battery_auto_train_history_days;
+ const validation=fields.battery_auto_train_validation_days,cadence=fields.battery_auto_train_cadence;
+ if(!autoTrainingFormLoaded){
+  enabled.checked=Boolean(config.battery_auto_train_enabled);
+  history.value=config.battery_auto_train_history_days??9;
+  validation.value=config.battery_auto_train_validation_days??2;
+  cadence.value=config.battery_auto_train_cadence??'weekly';
+  autoTrainingFormLoaded=true;
+ }
+ const batterySelected=$('#dataset-model').value==='battery';
+ const id=selectedModelId(),saved=savedAutomaticTraining(id);
+ const forecastEnabled=fields.forecast_auto_enabled,forecastMode=fields.forecast_auto_mode;
+ const forecastSchedule=!batterySelected&&forecastEnabled.checked;
+ const showSchedule=batterySelected?enabled.checked:forecastSchedule;
+ const autoMode=showSchedule||Boolean(saved);
+ enabled.disabled=!batterySelected;
+ for(const field of [history,validation,cadence])field.disabled=!batterySelected||!showSchedule;
+ validation.max=history.valueAsNumber-1;
+ $('#battery-auto-training').hidden=!batterySelected;
+ $('#battery-auto-options').hidden=!batterySelected||!showSchedule;
+ $('#forecast-auto-training').hidden=batterySelected;
+ $('#forecast-auto-options').hidden=!forecastSchedule;
+ forecastEnabled.disabled=batterySelected;
+ forecastMode.disabled=!forecastSchedule;
+ fields.forecast_auto_cadence.disabled=!forecastSchedule;
+ const rolling=forecastMode.value==='rolling';
+ $('#rolling-history-field').hidden=!rolling;
+ $('#growing-start-field').hidden=rolling;
+ fields.forecast_auto_history_days.disabled=!forecastSchedule||!rolling;
+ fields.forecast_auto_start_date.disabled=!forecastSchedule||rolling;
+ const preview=$('#forecast-window-preview'),resolved=forecastWindow?.dates;
+ if(forecastSchedule){
+  let text=forecastWindow?.reason||'Checking sensor history…';
+  if(resolved)text=`Training ${resolved.train_start} to ${resolved.train_end}. Validation ${resolved.validation_start} to ${resolved.validation_end} (${forecastWindow.validation_days} days).`;
+  if(preview.textContent!==text)preview.textContent=text;
+  preview.classList.toggle('warning',Boolean(forecastWindow?.reason));
+ }
+ $('#manual-date-fields').hidden=showSchedule;
+ $$('#manual-date-fields input').forEach(field=>{
+  field.disabled=showSchedule;
+  field.required=!autoMode;
+ });
+ $('#manual-training-help').hidden=showSchedule;
+ $('#battery-manual-help').hidden=!batterySelected;
+ $('#forecast-training-help').hidden=batterySelected;
+ $('#prepare-data-label').textContent=autoMode?'Save training settings':'Prepare data';
+ $('#prepare-data-button').disabled=Boolean(state.busy);
+ applySuggestedDates();
+ showTrainingStatus('#battery-auto-status',batterySelected&&showSchedule&&saved?state.battery_auto_training:null);
+ showTrainingStatus('#forecast-auto-status',forecastSchedule&&saved?state.forecast_auto_training?.[id]:null);
+}
 function datasets(){
+ renderAutoTraining();
  const id=selectedModelId(),d=(state.datasets||[]).find(x=>x.id===id),existing=(state.models||[]).find(x=>x.dataset_id===id),candidate=(state.candidates||[]).find(x=>x.dataset_id===id);
- const disabled=state.busy?'disabled':'';
- let html=jobsHTML()+`<article class="panel"><div class="eyebrow">2. TRAIN A CANDIDATE</div><h2>${d?'Data prepared':'Prepare data first'}</h2>`;
+ const disabled=state.busy?'disabled':'',autoMode=savedAutomaticTraining(id);
+ let html=jobsHTML()+`<article class="panel"><div class="eyebrow">${autoMode?'2. TRAINING DATA':'2. TRAIN A CANDIDATE'}</div><h2>${autoMode?'Latest training data':d?'Data prepared':'Prepare data first'}</h2>`;
  if(d)html+=`<div class="metric-grid"><div><small>Training readings</small><strong>${d.training_rows.toLocaleString()}</strong></div><div><small>Validation readings</small><strong>${d.validation_rows.toLocaleString()}</strong></div><div><small>Coverage</small><strong>${d.coverage_pct}%</strong></div></div>${chart(d.preview,[{key:'value',color:colors.solar,label:d.preview_hours>1?'Average prepared value':'Prepared value',unit:['load','solar'].includes(d.kind)?'kW':''}])}${d.preview_hours>1?`<p>${d.preview_hours>=24?d.preview_hours/24+'-day':d.preview_hours+'-hour'} averages of prepared ${['load','solar'].includes(d.kind)?'power (kW)':'values'}. Missing readings are omitted from averages; fully missing periods appear as gaps.</p>`:''}<p>Prepared ${esc(new Date(d.created_at).toLocaleString('en-AU'))}. Training: ${esc(d.request?.train_start)}–${esc(d.request?.train_end)}. Validation: ${esc(d.request?.validation_start)}–${esc(d.request?.validation_end)}.</p><p>${d.sufficient?'Ready to train':esc(d.readiness)}. ${d.kind==='solar'&&d.quality?Object.entries(d.quality.excluded_by_reason||{}).filter(([reason])=>!reason.startsWith('derived')&&reason!=='missing').reduce((n,[_,r])=>n+r.hours,0):d.filtered_outliers} invalid readings excluded; ${d.kind==='solar'?d.filled_hours+' estimated solar hours.':''}</p>${d.calendar?.missing_school_hours?`<div class="info warning">School-calendar coverage is missing for ${d.calendar.missing_school_hours} hours.</div>`:''}`;
  if(d?.availability?.excluded_leading_hours>0)html+=`<div class="info">${fmt(d.availability.excluded_leading_hours,1)} hours before recorded history excluded. ${d.availability.first_recorded_at?'Readings begin '+esc(new Date(d.availability.first_recorded_at).toLocaleString('en-AU',{timeZone:config.timezone}))+'.':'No readings are available in the selected period.'}</div>`;
  if(d?.quality)html+=`<details><summary>Data quality and history coverage</summary>${qualitySummary(d)}</details>`;
- html+=`<p>${candidate?'Activate or delete the candidate before training again.':'Training creates a candidate. Your active model stays in use.'}</p><button class="primary train" data-id="${esc(id)}" ${!d?.sufficient||candidate||state.busy?'disabled':''}>Train candidate →</button></article>`;
- html+=`<article class="panel"><div class="eyebrow">3. REVIEW AND CHOOSE</div><h2>Active model and candidate</h2><p>${existing?'Active model trained '+esc(new Date(existing.trained_at).toLocaleString('en-AU'))+'.':'No active model yet. Activate your first candidate to start forecasting.'}</p>${modelDetails(existing)}`;
+ if(autoMode){if(!d)html+='<p>History will appear after the first run prepares it.</p>';}
+ else html+=`<p>${candidate?'Activate or delete the candidate before training again.':'Training creates a candidate. Your active model stays in use.'}</p><button class="primary train" data-id="${esc(id)}" ${!d?.sufficient||candidate||state.busy?'disabled':''}>Train candidate →</button>`;
+ html+=`</article><article class="panel"><div class="eyebrow">${autoMode?'3. TRAINING RESULTS':'3. REVIEW AND CHOOSE'}</div><h2>${autoMode&&!candidate?id==='battery'?'Battery calibration':'Active model':'Active model and candidate'}</h2><p>${existing?'Active model trained '+esc(new Date(existing.trained_at).toLocaleString('en-AU'))+'.':autoMode?'No active model yet.':'No active model yet. Activate your first candidate to start forecasting.'}</p>${modelDetails(existing)}`;
  if(candidate){
   const baseline=candidate.comparison,pairedCandidate=baseline?.candidate_metrics?{...candidate,metrics:baseline.candidate_metrics,forecast_validation:candidate.kind==='solar'?baseline.candidate_validation:candidate.forecast_validation,load_validation:candidate.kind==='load'?baseline.candidate_validation:candidate.load_validation}:candidate,rows=[['MAE ('+(candidate.metric_unit||'kW')+')',baseline?.metrics?.mae,pairedCandidate.metrics?.mae],['RMSE',baseline?.metrics?.rmse,pairedCandidate.metrics?.rmse],['R²',baseline?.metrics?.r2,pairedCandidate.metrics?.r2]];
   rows.push(...solarValidationRows(pairedCandidate,baseline));
@@ -186,10 +302,9 @@ function datasets(){
   html+=(candidate.comparison_note?`<div class="info">${esc(candidate.comparison_note)}</div>`:'')+solarValidationNote(candidate)+loadValidationNote(candidate)+quantileValidationDetails(candidate);
   html+=legend([['Actual',colors.actual],['Candidate',colors.predicted],...(baseline?[['Active','#657d96']]:[])])+chart(points,[{key:'actual',color:colors.actual},{key:'predicted',color:colors.predicted},...(baseline?[{key:'baseline',color:'#657d96'}]:[])])+modelDetails(candidate)+`<p>${candidate.kind==='solar'?'Validation covers '+(candidate.forecast_validation?.unique_target_hours??'—')+' distinct target hours; forecast windows overlap.':candidate.validation_rows.toLocaleString()+' validation samples.'} Use the candidate to replace your active model, or delete it to keep the active model.</p><div class="model-actions"><button class="primary model-promote" data-id="${esc(id)}" ${disabled}>Use candidate</button><button class="secondary model-delete" data-id="${esc(id)}" ${disabled}>Delete candidate</button></div>`;
  }else if(existing){html+=`<div class="info">No candidate awaiting review.</div><p>${existing.kind==='solar'?'Daylight average error (MAE)':'Average error (MAE)'}: ${fmt(existing.forecast_validation?.daytime?.mae??existing.metrics?.mae,3)} ${esc(existing.metric_unit||'kW')}.</p>${solarValidationNote(existing)}${loadValidationNote(existing)}${existing.forecast_validation?`<div class="comparison-wrap"><table class="comparison"><thead><tr><th>Validation measure</th><th>Active model</th></tr></thead><tbody>${solarValidationRows(existing).map(([label,_,value])=>`<tr><td>${esc(label)}</td><td>${fmt(value,3)}</td></tr>`).join('')}</tbody></table></div>`:''}${legend([['Actual',colors.actual],['Active',colors.predicted]])}${chart(existing.chart,[{key:'actual',color:colors.actual},{key:'predicted',color:colors.predicted}])}`;}
- else html+='<p>Calibration results will appear here.</p>';
+ else if(!autoMode)html+='<p>Calibration results will appear here.</p>';
  if(!candidate&&(existing?.load_validation?.quantile||existing?.forecast_validation?.quantile))html+=`<details><summary>Uncertainty validation results</summary><div class="comparison-wrap"><table class="comparison"><thead><tr><th>Validation measure</th><th>Active model</th></tr></thead><tbody>${quantileValidationRows(existing).map(([label,_,value])=>`<tr><td>${esc(label)}</td><td>${fmt(value,3)}</td></tr>`).join('')}</tbody></table></div>${quantileValidationDetails(existing)}</details>`;
  $('#dataset-results').innerHTML=html+'</article>';
- $('#dataset-form button[type=submit]').disabled=Boolean(state.busy);
 }
 function sensorOptions(value='',context='power'){let sensors=context==='soc'?socSensors:context==='energy'?energySensors:powerSensors;let options=sensors.map(s=>`<option value="${esc(s.id)}" ${s.id===value?'selected':''}>${esc(s.name)} (${esc(s.unit)})</option>`).join('');if(value&&!sensors.some(s=>s.id===value))options=`<option selected value="${esc(value)}">${esc(value)}</option>`+options;return options;}
 function bankRow(bank){let div=document.createElement('div');div.className='repeat-row bank-row';div.dataset.id=bank.id;div.innerHTML=`<div class="repeat-head">Panel bank<button type="button" class="remove">Remove</button></div><label>Name<input data-key="name" value="${esc(bank.name)}" required></label><label data-bank-sensor>Solar production sensor<select data-key="entity">${sensorOptions(bank.entity)}</select></label><label data-panel-count>Number of panels<input data-key="panel_count" type="number" min="1" step="1" value="${bank.panel_count||1}" required></label><div class="form-grid"><label>Direction (azimuth °)<input data-key="azimuth" type="number" min="0" max="360" value="${bank.azimuth}"></label><label>Tilt (°)<input data-key="tilt" type="number" min="0" max="90" value="${bank.tilt}"></label></div><p>Direction: N 0°, E 90°, S 180°, W 270°.</p>`;$('#banks').append(div);updateSolarMode();}
@@ -242,9 +357,10 @@ function renderSetup(){
  report.innerHTML=`<strong>${problems.length?`${problems.length} sensor selection${problems.length===1?' needs':'s need'} attention`:'Sensor checks passed'}</strong><details><summary>Sensor status and recorded history</summary><div class="setup-list">${setup.roles.map(r=>`<div class="setup-row ${needsAttention(r)?'problem':''}"><strong>${esc(r.label)}</strong><small>${esc(r.entity||'No sensor selected')} · ${esc(names[r.status]||r.status)}${r.value!=null&&!['historical_only','nighttime'].includes(r.status)?` · ${esc(r.value)} ${esc(r.unit)}`:''}</small><small>${r.history.rows?`${r.history.rows.toLocaleString()} recent ${r.history.period==='5minute'?'5-minute':'hourly'} readings · ${esc(r.history.first.slice(0,10))} to ${esc(r.history.last.slice(0,10))}`:'No recorded readings found in the last 30 days'}</small></div>`).join('')}</div></details>`;
 }
 function applySuggestedDates(){
- let suggestion=setup.suggestions?.[$('#dataset-model').value],hint=$('#date-suggestion');
- if(!suggestion){hint.textContent='Connect to Home Assistant for suggested dates.';return;}
- if(suggestion.reason){hint.textContent=suggestion.reason+' More recorded history is needed.';hint.classList.add('warning');return;}
+ let suggestion=forecastWindow?.dates??forecastWindow??setup.suggestions?.[$('#dataset-model').value],hint=$('#date-suggestion');
+ if($('#manual-date-fields').hidden)return;
+ if(!suggestion){hint.classList.remove('warning');hint.textContent='Connect to Home Assistant for suggested dates.';return;}
+ if(suggestion.reason){hint.textContent=suggestion.reason;hint.classList.add('warning');return;}
  hint.classList.remove('warning');
  hint.textContent=`Suggested dates: ${suggestion.train_start}–${suggestion.train_end} for training, ${suggestion.validation_start}–${suggestion.validation_end} for validation. You can edit these dates.`;
  if(!datesEdited){for(let key of ['train_start','train_end','validation_start','validation_end'])$('#dataset-form').elements[key].value=suggestion[key];}
@@ -253,15 +369,54 @@ async function loadSetup(){
  try{setup=await api('/setup');renderSetup();applySuggestedDates();}
  catch(error){$('#setup-report').textContent='Sensor check unavailable: '+error.message;}
 }
-function setDatasetDefaults(){let form=$('#dataset-form'),model=form.model.value,kind=model.split(':')[0],today=new Date(),iso=d=>d.toISOString().slice(0,10),ago=n=>{let d=new Date(today);d.setDate(d.getDate()-n);return iso(d);};let short=kind==='battery';form.elements.interpolate_hours.value=1;form.elements.max_power_kw.value=kind==='solar'?config.solar_max_power_kw:config.load_max_power_kw;form.elements.unit.value='';form.elements.combine.value='splice';form.train_start.value=short?ago(9):ago(30);form.train_end.value=ago(short?4:15);form.validation_start.value=ago(short?3:14);form.validation_end.value=ago(1);selected=kind==='load'?[config.consumption_entity]:kind==='solar'?[solarTargets().find(b=>b.id===model.split(':')[1]).entity]:[config.battery_power_entity,config.battery_soc_entity];const combinedSolar=kind==='solar'&&config.solar_mode==='combined';$('#solar-calibration-help').hidden=!combinedSolar;$('#solar-calibration-help').textContent=combinedSolar?'Train one model against measured total AC production. Each bank’s panel count weights its direction and tilt in the sunlight inputs. Each bank’s sunlight input is retained separately, while one shared model predicts total production; individual bank output is not measured. Changing the sensor, panel counts or layout requires preparing data and training again.':'';$('#quality-fields').hidden=short;$('#solar-fill-label').hidden=kind!=='solar';$('#combine-label').hidden=short;form.elements.combine.disabled=short;form.elements.max_power_kw.disabled=short;form.elements.interpolate_hours.disabled=kind!=='solar';$('#sensor-search').value='';datesEdited=false;const saved=(state.datasets||[]).find(d=>d.id===selectedModelId());if(saved?.request){for(const key of ['train_start','train_end','validation_start','validation_end','combine','max_power_kw','interpolate_hours','unit'])if(saved.request[key]!=null)form.elements[key].value=saved.request[key];datesEdited=true;}renderSensors();applySuggestedDates();datasets();}
+function setDatasetDefaults(){
+ const form=$('#dataset-form'),fields=form.elements,model=form.model.value,[kind,bankId]=model.split(':');
+ const battery=kind==='battery',id=selectedModelId(),today=new Date();
+ const ago=days=>{const date=new Date(today);date.setDate(date.getDate()-days);return date.toISOString().slice(0,10);};
+ const previous=(state.datasets||[]).find(dataset=>dataset.id===id)?.request;
+ const schedule=!battery&&savedAutomaticTraining(id);
+ const options=schedule||previous||{};
+ const fallback=kind==='load'?(config.historical_consumption_entities?.filter(Boolean)||[]):
+  kind==='solar'?[solarTargets().find(bank=>bank.id===bankId)?.entity]:[config.battery_power_entity,config.battery_soc_entity];
+ selected=[...(options.entities||(fallback.length?fallback:[config.consumption_entity]))].filter(Boolean);
+ fields.interpolate_hours.value=options.interpolate_hours??1;
+ fields.max_power_kw.value=options.max_power_kw??(kind==='solar'?config.solar_max_power_kw:config.load_max_power_kw);
+ fields.unit.value=options.unit??'';
+ fields.combine.value=options.combine??'splice';
+ fields.train_start.value=previous?.train_start??ago(battery?9:30);
+ fields.train_end.value=previous?.train_end??ago(battery?4:15);
+ fields.validation_start.value=previous?.validation_start??ago(battery?3:14);
+ fields.validation_end.value=previous?.validation_end??ago(1);
+ datesEdited=Boolean(previous&&!previous.automatic_window);
+ fields.forecast_auto_enabled.checked=Boolean(schedule);
+ fields.forecast_auto_mode.value=schedule?.mode??'rolling';
+ fields.forecast_auto_cadence.value=schedule?.cadence??'monthly';
+ fields.forecast_auto_history_days.value=schedule?.history_days??'';
+ fields.forecast_auto_start_date.value=schedule?.start_date??'';
+ historyEdited=schedule?.history_days!=null;
+ startEdited=schedule?.start_date!=null;
+ const combinedSolar=kind==='solar'&&config.solar_mode==='combined';
+ $('#solar-calibration-help').hidden=!combinedSolar;
+ $('#solar-calibration-help').textContent=combinedSolar?'Train one model against measured total AC production. Each bank’s panel count weights its direction and tilt in the sunlight inputs. Each bank’s sunlight input is retained separately, while one shared model predicts total production; individual bank output is not measured. Changing the sensor, panel counts or layout requires preparing data and training again.':'';
+ $('#quality-fields').hidden=battery;
+ $('#solar-fill-label').hidden=kind!=='solar';
+ $('#combine-label').hidden=battery;
+ fields.combine.disabled=battery;
+ fields.max_power_kw.disabled=battery;
+ fields.interpolate_hours.disabled=kind!=='solar';
+ $('#sensor-search').value='';
+ renderSensors();
+ refreshTrainingWindow();
+ datasets();
+}
 function calibrationSensor(label,value,context,key){return `<label>${esc(label)}<select data-role="${esc(key)}" required><option value="">Choose a sensor</option>${sensorOptions(value,context)}</select></label>`;}
 function renderCalibrationSensors(){
  const root=$('#calibration-sensors');
- root.innerHTML=`<fieldset class="sensor-role"><legend>Battery power</legend><p>Charge and discharge power, in W or kW.</p>${calibrationSensor('Power sensor',config.battery_power_entity,'power','battery_power_entity')}</fieldset><fieldset class="sensor-role"><legend>Battery state of charge</legend><p>Stored charge as a percentage (%).</p>${calibrationSensor('State of charge sensor',config.battery_soc_entity,'soc','battery_soc_entity')}</fieldset><p class="sensor-role-note">These sensor assignments are shared with Settings. Preparing data saves any changes.</p>`;
+ root.innerHTML=`<div class="sensor-settings-grid">${calibrationSensor('Battery power (W or kW)',config.battery_power_entity,'power','battery_power_entity')}${calibrationSensor('Battery state of charge (%)',config.battery_soc_entity,'soc','battery_soc_entity')}</div>`;
 }
-async function saveCalibrationSensors(){
+async function saveCalibrationSensors(schedule={}){
  const root=$('#calibration-sensors'),value=key=>root.querySelector(`[data-role="${key}"]`).value;
- const update={battery_power_entity:value('battery_power_entity'),battery_soc_entity:value('battery_soc_entity')};
+ const update={...schedule,battery_power_entity:value('battery_power_entity'),battery_soc_entity:value('battery_soc_entity')};
  if(Object.entries(update).some(([key,v])=>v!==config[key])){config=await api('/config',{method:'PUT',body:JSON.stringify(update)});fillSettings();}
  return [config.battery_power_entity,config.battery_soc_entity];
 }
@@ -270,15 +425,81 @@ function renderSensors(){
  $('#calibration-sensors').hidden=!calibration;$('#history-sensor-builder').hidden=calibration;$('#unit-override-label').hidden=calibration;
  if(calibration){$('#dataset-form').elements.unit.value='';renderCalibrationSensors(kind);return;}
  $('#calibration-sensors').innerHTML='';
- let search=$('#sensor-search').value.toLowerCase(),list=energySensors;
- $('#sensor-list').innerHTML=list.filter(s=>selected.includes(s.id)||!search||(s.id+' '+s.name).toLowerCase().includes(search)).sort((a,b)=>Number(selected.includes(b.id))-Number(selected.includes(a.id))).map(s=>`<label><input type="checkbox" value="${esc(s.id)}" ${selected.includes(s.id)?'checked':''}>${esc(s.name)} · ${esc(s.unit)}<small>${esc(s.id)}</small></label>`).join('');
+ let search=$('#sensor-search').value.toLowerCase();
+ const known=new Set(energySensors.map(sensor=>sensor.id));
+ const list=[...energySensors,...selected.filter(id=>!known.has(id)).map(id=>({id,name:id,unit:''}))];
+ $('#sensor-list').innerHTML=list.filter(s=>selected.includes(s.id)||!search||(s.id+' '+s.name).toLowerCase().includes(search)).sort((a,b)=>Number(selected.includes(b.id))-Number(selected.includes(a.id))).map(s=>`<label><input type="checkbox" value="${esc(s.id)}" ${selected.includes(s.id)?'checked':''}>${esc(s.name)}${s.unit?' · '+esc(s.unit):''}<small>${esc(s.id)}</small></label>`).join('');
  $('#selected-sensors').textContent=`${selected.length} selected · ${kind==='load'?'newest replacement takes priority':'panel output history'}`;
 }
 async function refreshState(){try{state=await api('/dashboard');let f=state.forecast;$('#status').textContent=state.busy?'Updating models':f?.ready?(f.weather_cached?'Forecast using cached weather':'Live forecast'):(f?.uncertainty?.status)||(config.token_configured?'Updating forecast':'Configure connection');$('#status').classList.toggle('warn',!f?.ready||f.weather_cached);let notice=state.error||(f?.ready&&f.weather_cached?'Open-Meteo is temporarily unavailable. Using recent cached weather.':'');$('#notice').hidden=!notice;$('#notice').className='info warning';$('#notice').textContent=notice;$('#updated').textContent=f?.updated_at?'Forecast updated '+new Date(f.updated_at).toLocaleString('en-AU',{timeZone:config.timezone}):'Waiting for first forecast';const expanded=$$('details[open]').map(d=>[d.closest('.page')?.id,d.querySelector('summary')?.textContent]);chartRegistry.clear();chartCounter=0;dashboard();datasets();$$('details').forEach(d=>{if(expanded.some(([page,label])=>page===d.closest('.page')?.id&&label===d.querySelector('summary')?.textContent))d.open=true;});if(lastChartHover)drawChartHover(lastChartHover);}catch(e){toast(e.message);}}
-function tab(name){hideChartHover();currentTab=name;$$('.page').forEach(p=>p.hidden=p.id!==name);$$('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));$('#page-title').textContent=titles[name][0];$('#page-subtitle').textContent=titles[name][1];if(name==='settings'){if(!formLoaded)fillSettings();showHomeMap();}if(name==='dashboard')dashboard();location.hash=name;}
+function tab(name){hideChartHover();currentTab=name;$$('.page').forEach(p=>p.hidden=p.id!==name);$$('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));$('#page-title').textContent=titles[name][0];$('#page-subtitle').textContent=titles[name][1];if(name==='settings'){if(!formLoaded)fillSettings();showHomeMap();}if(name==='dashboard')dashboard();if(name==='datasets')refreshTrainingWindow();location.hash=name;}
 $$('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.tab));$('#refresh').onclick=async()=>{let b=$('#refresh');b.disabled=true;b.textContent='Refreshing…';try{await api('/refresh',{method:'POST'});await refreshState();toast('Forecast refreshed.');}catch(e){toast(e.message);}finally{b.disabled=false;b.textContent='↻ Refresh forecast';}};
-$('#dataset-model').onchange=setDatasetDefaults;$$('#dataset-form input[type=date]').forEach(input=>input.addEventListener('input',()=>{datesEdited=true;}));$('#sensor-search').oninput=renderSensors;$('#sensor-list').onchange=e=>{let id=e.target.value;if(e.target.checked&&!selected.includes(id))selected.push(id);else if(!e.target.checked)selected=selected.filter(x=>x!==id);$('#selected-sensors').textContent=selected.length+' selected';};
-$('#dataset-form').onsubmit=async e=>{e.preventDefault();let d=Object.fromEntries(new FormData(e.target));let [kind,bank_id]=d.model.split(':');delete d.model;d={...d,kind,bank_id,entities:selected,max_power_kw:Number(d.max_power_kw??40),interpolate_hours:Number(d.interpolate_hours??1)};try{if(kind==='battery')d.entities=await saveCalibrationSensors(kind);await api('/datasets',{method:'POST',body:JSON.stringify(d)});toast('Preparing data. See progress beside this form.');await refreshState();}catch(err){toast(err.message);}};
+document.addEventListener('input',e=>{
+ if(e.target.form?.id!=='dataset-form')return;
+ const name=e.target.name;
+ if(name==='battery_auto_train_enabled'||name==='battery_auto_train_history_days')renderAutoTraining();
+ if(name==='forecast_auto_history_days')historyEdited=Boolean(e.target.value);
+ if(name==='forecast_auto_start_date')startEdited=Boolean(e.target.value);
+ if(['forecast_auto_enabled','forecast_auto_mode','forecast_auto_history_days','forecast_auto_start_date','combine'].includes(name))refreshTrainingWindow();
+});
+$('#dataset-model').onchange=setDatasetDefaults;
+$$('#manual-date-fields input').forEach(input=>input.addEventListener('input',()=>{datesEdited=true;}));
+$('#sensor-search').oninput=renderSensors;
+$('#sensor-list').onchange=e=>{
+ const id=e.target.value;
+ selected=e.target.checked?[...new Set([...selected,id])]:selected.filter(entity=>entity!==id);
+ $('#selected-sensors').textContent=selected.length+' selected';
+ refreshTrainingWindow();
+};
+$('#dataset-form').onsubmit=async e=>{
+ e.preventDefault();
+ const fields=e.target.elements, model=fields.model.value;
+ const [kind,bank_id]=model.split(':'),id=selectedModelId(),battery=kind==='battery';
+ const enabled=battery?fields.battery_auto_train_enabled.checked:fields.forecast_auto_enabled.checked;
+ try{
+  if(enabled||savedAutomaticTraining(id)){
+   if(battery){
+    const schedule={battery_auto_train_enabled:enabled};
+    if(enabled){
+     schedule.battery_auto_train_history_days=fields.battery_auto_train_history_days.valueAsNumber;
+     schedule.battery_auto_train_validation_days=fields.battery_auto_train_validation_days.valueAsNumber;
+     schedule.battery_auto_train_cadence=fields.battery_auto_train_cadence.value;
+    }
+    await saveCalibrationSensors(schedule);
+    autoTrainingFormLoaded=false;
+   }else{
+    const schedules={...config.forecast_auto_training};
+    if(enabled){
+     if(!selected.length){toast('Select sensors for automatic training.');return;}
+     const options=forecastTrainingOptions(fields,true);
+     if(options.mode==='rolling'&&!options.history_days)options.history_days=forecastWindow?.suggested_history_days??null;
+     if(options.mode==='growing'&&!options.start_date){
+      options.start_date=forecastWindow?.first_date;
+      if(!options.start_date){toast('Enter a history start date or wait for the suggested date.');return;}
+     }
+     schedules[id]={...options,max_power_kw:fields.max_power_kw.valueAsNumber||null,
+                    interpolate_hours:kind==='solar'?(fields.interpolate_hours.valueAsNumber||0):1,unit:fields.unit.value};
+    }else delete schedules[id];
+    config=await api('/config',{method:'PUT',body:JSON.stringify({forecast_auto_training:schedules})});
+    historyEdited=schedules[id]?.history_days!=null;
+    startEdited=schedules[id]?.start_date!=null;
+   }
+   renderAutoTraining();
+   toast(enabled?'Training settings saved.':'Automatic training turned off.');
+   await refreshState();
+   return;
+  }
+  const dates=Object.fromEntries(['train_start','train_end','validation_start','validation_end'].map(key=>[key,fields[key].value]));
+  const entities=battery?await saveCalibrationSensors():selected;
+  const dataset={...dates,kind,bank_id,entities,combine:battery?'splice':fields.combine.value,
+                 max_power_kw:battery?40:fields.max_power_kw.valueAsNumber||(kind==='solar'?config.solar_max_power_kw:config.load_max_power_kw),
+                 interpolate_hours:kind==='solar'?(fields.interpolate_hours.valueAsNumber||0):1,
+                 unit:fields.unit.value};
+  await api('/datasets',{method:'POST',body:JSON.stringify(dataset)});
+  toast('Preparing data. See progress beside this form.');
+  await refreshState();
+ }catch(err){toast(err.message);}
+};
 document.addEventListener('change',e=>{if(e.target.matches('[data-inverter-maximum]')){const manual=e.target.closest('.charge-rate').querySelector('[data-custom-rate]');manual.hidden=e.target.checked;manual.querySelector('input').disabled=e.target.checked;}if(e.target.id==='soc-export-plan'){socPlan=e.target.value;dashboard();}});
 document.addEventListener('keydown',e=>{if(e.target.closest('[data-export-plan]')&&['Enter',' '].includes(e.key)){e.preventDefault();socPlan=e.target.closest('[data-export-plan]').dataset.exportPlan;dashboard();}});
 document.addEventListener('click',async e=>{

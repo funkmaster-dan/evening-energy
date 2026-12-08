@@ -180,7 +180,8 @@ def build_dataset(settings, req, progress):
     minimum=24*7 if kind in ('load','solar') else 48
     sufficient=len(train)>=minimum and len(valid)>=24
     if kind=='solar':sufficient=sufficient and int(train.measurement_valid.sum())>=100
-    manifest={'quality_policy':QUALITY_POLICY,'training_start':start.isoformat(),'training_end':train_end.isoformat(),'final_periods':[{'start':val_start.isoformat(),'end':end.isoformat(),'reason':'Explicit user dates; untouched final test'}]}
+    validation_reason='Automatic holdout; untouched final test' if req.get('automatic_window') else 'Explicit user dates; untouched final test'
+    manifest={'quality_policy':QUALITY_POLICY,'training_start':start.isoformat(),'training_end':train_end.isoformat(),'final_periods':[{'start':val_start.isoformat(),'end':end.isoformat(),'reason':validation_reason}]}
     validation_cases=[];skipped=[];development=None
     if kind in ('load','solar'):
         from .study import cases,window

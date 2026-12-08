@@ -85,6 +85,10 @@ The app keeps one active model and one pending candidate per model; resolve a ca
 
 Start with at least **seven training days and four validation days** for consumption. More history is useful for seasonal behavior; the interface recommends a year or more where available, with 28–56 recent days held out for validation. Battery calibration needs five-minute readings covering both charging and discharging. Readiness depends on usable readings and complete forecast windows, not just date-range length.
 
+To schedule battery retraining, open **Models**, select **Battery efficiency**, tick **Train automatically**, and click **Save training settings**. This saves the schedule and battery sensors together. The default schedule trains weekly on the last nine completed days of Home Assistant history, using seven days for fitting and the latest two for validation. Successful runs activate the new calibration. If a manual candidate is pending, use or delete it to resume automatic training.
+
+Home consumption and each solar model also support **Train automatically**. A **Rolling window** uses the latest history up to the selected number of days. A **Growing window** keeps its start date and adds newer history as it arrives. The form searches up to five years of readings from the selected sensors to suggest a duration or start date. It previews the split and reserves the latest 4–56 days for validation based on available readings. Training runs monthly by default and activates the model after successful training. Resolve any pending manual candidate before the schedule can run.
+
 ### Choosing the right sensors
 
 | Input | What to select |

@@ -1,11 +1,13 @@
 import json, os
 from typing import Literal
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from pydantic import BaseModel, Field, model_validator
 
 DATA = Path(os.getenv('ENERGY_DATA_DIR', 'data'))
 DATA.mkdir(parents=True, exist_ok=True)
+BATTERY_HISTORY_MAX_DAYS = 365
+FORECAST_HISTORY_MAX_DAYS = 365 * 5
 
 class Bank(BaseModel):
     id: str
@@ -35,6 +37,24 @@ class Window(TimeWindow):
 class ExportWindow(TimeWindow):
     discharge_kw: float | None = Field(default=None, ge=0)
 
+class ForecastTraining(BaseModel):
+    mode: Literal['rolling', 'growing'] = 'rolling'
+    cadence: Literal['daily', 'weekly', 'monthly'] = 'monthly'
+    history_days: int | None = Field(default=None, ge=11, le=FORECAST_HISTORY_MAX_DAYS)
+    start_date: date | None = None
+    entities: list[str] = Field(default_factory=list)
+    combine: Literal['splice', 'sum'] = 'splice'
+    max_power_kw: float | None = Field(default=None, gt=0)
+    interpolate_hours: int = Field(default=1, ge=0, le=1)
+    unit: Literal['', 'W', 'kW', 'Wh', 'kWh'] = ''
+
+    @model_validator(mode='after')
+    def validate_sources(self):
+        if self.unit and len(self.entities)>1:
+            raise ValueError('Use a unit override with a single sensor')
+        return self
+
+
 class Settings(BaseModel):
     ha_url: str = 'http://homeassistant.local:8123'
     ha_token: str = ''
@@ -51,6 +71,11 @@ class Settings(BaseModel):
     load_interval_minutes: int = Field(default=60, ge=5)
     solar_interval_minutes: int = Field(default=60, ge=5)
     battery_interval_minutes: int = Field(default=5, ge=1)
+    battery_auto_train_enabled: bool = False
+    battery_auto_train_history_days: int = Field(default=9, ge=2, le=BATTERY_HISTORY_MAX_DAYS)
+    battery_auto_train_validation_days: int = Field(default=2, ge=1, le=BATTERY_HISTORY_MAX_DAYS-1)
+    battery_auto_train_cadence: Literal['daily', 'weekly', 'monthly'] = 'weekly'
+    forecast_auto_training: dict[str, ForecastTraining] = Field(default_factory=dict)
     live_interval_seconds: int = Field(default=60, ge=15)
     consumption_entity: str = 'sensor.home_power'
     historical_consumption_entities: list[str] = ['sensor.home_power']
@@ -78,11 +103,17 @@ class Settings(BaseModel):
         return values
 
     @model_validator(mode='after')
-    def validate_solar(self):
+    def validate_models(self):
+        if self.battery_auto_train_validation_days >= self.battery_auto_train_history_days:
+            raise ValueError('Battery training history must include training days as well as validation days')
         if not self.banks or len({b.id for b in self.banks}) != len(self.banks):
             raise ValueError('Add at least one panel bank with unique identifiers')
         if any(b.id == '__combined' for b in self.banks):
             raise ValueError('Reserved panel bank identifier')
+        if any(name!='load' and not name.startswith('solar-') for name in self.forecast_auto_training):
+            raise ValueError('Choose a consumption or solar model for automatic training')
+        if any(not options.entities for options in self.forecast_auto_training.values()):
+            raise ValueError('Select sensors for automatic training')
         if self.solar_mode == 'combined' and not self.solar_ct_entity.strip():
             raise ValueError('Choose a combined solar production sensor')
         return self
@@ -116,6 +147,11 @@ def solar_configuration(settings,bank_id):
 def load_settings():
     p=DATA / 'config.json'
     values=json.loads(p.read_text()) if p.exists() else {}
+    saved_history=values.get('battery_auto_train_history_days')
+    if isinstance(saved_history,int) and saved_history>BATTERY_HISTORY_MAX_DAYS:
+        values.pop('battery_auto_train_history_days')
+        values.pop('battery_auto_train_validation_days',None)
+        values['battery_auto_train_enabled']=False
     return Settings(**values)
 
 def read_json(name, default=None):

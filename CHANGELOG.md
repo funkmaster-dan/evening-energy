@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.0
+
+- Schedule automatic training for consumption, solar and battery models. Successful runs activate the new model, and pending manual candidates pause automatic training.
+- Preview rolling and growing history windows for consumption and solar. Rolling windows use recent completed days, and growing windows keep a fixed start date.
+- Preserve manual data exclusions and restorations during scheduled retraining.
+
 ## v1.3.1
 
 - Keep forecasts refreshing through temporary Open-Meteo failures by reusing recent weather and current Home Assistant battery readings.

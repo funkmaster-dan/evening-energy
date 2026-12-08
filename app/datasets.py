@@ -1,7 +1,7 @@
 import json
 import numpy as np, pandas as pd, pvlib
 from .config import DATA, write_json, read_json, solar_banks
-from .sources import HomeAssistant, Weather, Calendar, solar_weather
+from .sources import HomeAssistant, Calendar, REANALYSIS_SOURCE, consumption_weather, solar_weather
 from .load_splits import training_mask, split_coverage
 from .quality import QUALITY_POLICY, LOAD_PIPELINE, quality_frame, dark_hours, physical, battery_quality, target_bounds, load_context_metadata, attach_load_context, effective_policy, history_availability, exclusion_report
 
@@ -87,11 +87,11 @@ def build_dataset(settings, req, progress):
         progress('Fetching temperature and irradiance from Open-Meteo')
         if kind=='solar':
             weather=solar_weather(settings,bank,start,end,historical=True)
-            f=bank_features(weather,bank,settings).reindex(expected)
+            f=bank_features(weather.reindex(expected),bank,settings)
         else:
-            weather=Weather(settings).fetch(context_start,end,historical=True)
+            weather=consumption_weather(settings,context_start,end,historical=True)
             calendar=Calendar(settings).load()
-            f=features(weather,settings,calendar).reindex(expected)
+            f=features(weather.reindex(expected),settings,calendar)
         target=splice(raw,entities,req.get('combine','splice'))
         source=raw.notna().iloc[:,::-1].idxmax(axis=1).where(raw.notna().any(axis=1),'') if req.get('combine','splice')=='splice' else pd.Series('+'.join(entities),index=expected)
         source.attrs={}
@@ -146,7 +146,6 @@ def build_dataset(settings, req, progress):
         cleaned['train_eligible'] &= cleaned[FEATURES if kind=='load' else LEGACY_SOLAR_FEATURES].notna().all(axis=1)
         cleaned['coverage']=(cleaned.observed&cleaned.target.notna()&~cleaned.quality_flags.str.startswith('derived')).astype(float)
         cleaned['weather_available']=cleaned[FEATURES if kind=='load' else LEGACY_SOLAR_FEATURES].notna().all(axis=1)
-        cleaned['validation_eligible'] &= cleaned.weather_available
         details['source_history']=source_history(raw,entities,source,start,train_end,val_start,end)
         details['split_coverage']={name:split_coverage(cleaned,left,right,settings,complete=name=='training') for name,left,right in [('training',start,train_end),('validation',val_start,end)]}
         for name,left,right in [('training',start,train_end),('validation',val_start,end)]:
@@ -157,7 +156,7 @@ def build_dataset(settings, req, progress):
             details['flat_runs']=context_metadata['quality_runs']
             details['valid_plateaus'].extend({**plateau,'source_entity':entity} for entity in entities for plateau in raw.attrs.get('sensors',{}).get(entity,{}).get('details',{}).get('valid_plateaus',[]))
         details.update(exclusion_report(cleaned))
-        extra={'filtered_outliers':sum(v['hours'] for k,v in details['excluded_by_reason'].items() if k in ('physical_limit','implausible_flat_load','frozen_power_run','frozen_solar_run')),'filled_hours':int(cleaned.quality_flags.str.startswith('derived').sum()),'weather_source':'Open-Meteo historical weather','quality':details,'quality_policy':QUALITY_POLICY}
+        extra={'filtered_outliers':sum(v['hours'] for k,v in details['excluded_by_reason'].items() if k in ('physical_limit','implausible_flat_load','frozen_power_run','frozen_solar_run')),'filled_hours':int(cleaned.quality_flags.str.startswith('derived').sum()),'weather_source':REANALYSIS_SOURCE,'quality':details,'quality_policy':QUALITY_POLICY}
         if kind=='solar':
             for entity in entities:
                 for key in ('flat_runs','valid_plateaus'):details[key].extend({**r,'source_entity':entity} for r in raw.attrs.get('sensors',{}).get(entity,{}).get('details',{}).get(key,[]))
@@ -231,6 +230,9 @@ def list_datasets(settings=None):
             try:matches=summary['model_settings']==signature(settings,summary['kind'],summary.get('bank_id'))
             except (ValueError,StopIteration):matches=False
             if not matches:summary={**summary,'sufficient':False,'readiness':'Model inputs have changed. Prepare data again.'}
+        if summary.get('kind') in ('load','solar') and summary.get('weather_source')!=REANALYSIS_SOURCE:
+            model='consumption' if summary['kind']=='load' else 'solar'
+            summary={**summary,'sufficient':False,'readiness':f'Prepare data again to use ERA5 reanalysis for {model} training.'}
         summaries.append(summary)
     return summaries
 

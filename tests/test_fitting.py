@@ -65,5 +65,29 @@ class Fitting(unittest.TestCase):
         self.assertEqual(len(development['folds']),1)
         self.assertEqual(development['weather_basis'],'issued')
 
+    def test_historical_fallback_selects_issues_before_unpublished_era5(self):
+        from app.datasets import FEATURES
+        from app.study import cases
+
+        end=pd.Timestamp('2026-02-01',tz='UTC')
+        start=end-pd.Timedelta(days=11)
+        weather_end=end-pd.Timedelta(days=4)
+        index=pd.date_range(start-pd.Timedelta(days=35),end,freq='h',inclusive='left')
+        frame=pd.DataFrame(1.,index=index,columns=FEATURES)
+        frame=frame.assign(target=1.,context_target=1.,validation_eligible=True,
+                           train_eligible=index<weather_end,weather_available=index<weather_end)
+        frame.loc[~frame.weather_available,['temperature_2m','shortwave_radiation']]=np.nan
+
+        def replay(*args,**kwargs):
+            if kwargs.get('basis','issued')=='issued':
+                return [],[]
+            return cases(*args,**kwargs)
+
+        with patch('app.study.cases',side_effect=replay):
+            development=development_cases(frame,start,end,self.settings,'load')
+        self.assertEqual(development['weather_basis'],'historical')
+        self.assertEqual(development['end'],weather_end)
+        self.assertGreaterEqual(len({case['origin'].date() for case in development['cases']}),3)
+
 
 if __name__=='__main__':unittest.main()

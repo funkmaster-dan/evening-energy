@@ -6,40 +6,52 @@ from .load_splits import training_mask
 
 def development_cases(frame,start,end,settings,kind,bank=None,progress=lambda s:None,cached_only=False):
     from .study import cases,origins
-    valid=frame.validation_eligible&frame.target.notna()&training_mask(frame.index,start,end)
-    if kind=='solar':valid |= frame.full_dark.astype(bool)&frame.derived_method.eq('dark_zero')&training_mask(frame.index,start,end)
-    complete=valid.rolling(24,min_periods=24).sum().shift(-23).eq(24)
-    if kind=='load':
-        context=frame.get('context_target',frame.target).notna().rolling(168,min_periods=1).sum().shift(2)
-        complete &= context>=126
-    possible=frame.index[complete&(frame.index+pd.Timedelta(hours=24)<=end)]
-    if not len(possible):raise ValueError('No complete training-history day is available for stopping. Check dates and history coverage.')
-    finish=min(end,possible[-1]+pd.Timedelta(hours=24))
-    targets=frame.index[frame.train_eligible&frame.target.notna()&training_mask(frame.index,start,finish)]
-    if len(targets)<100:raise ValueError('Not enough training history before the development period')
-    count=min(672,max(96,int(len(targets)*.2)),len(targets)-48)
-    left=targets[-count]
-    def period(left,finish):
-        covered=set(possible)
-        issues=[t for t in origins(left,finish,settings) if t.floor('h') in covered and t+pd.Timedelta(hours=24)<=finish]
+    in_split=training_mask(frame.index,start,end)
+    valid=(frame.validation_eligible&frame.target.notna())&in_split
+    if kind=='solar':
+        valid |= frame.full_dark.astype(bool)&frame.derived_method.eq('dark_zero')&in_split
+
+    def bounds(basis):
+        covered=valid&frame.weather_available if basis=='historical' else valid
+        complete=covered.rolling(24,min_periods=24).sum().shift(-23).eq(24)
+        if kind=='load':
+            context=frame.get('context_target',frame.target).notna().rolling(168,min_periods=1).sum().shift(2)
+            complete &= context>=126
+        possible=frame.index[complete&(frame.index+pd.Timedelta(hours=24)<=end)]
+        if not len(possible):raise ValueError('No complete training-history day is available for stopping. Check dates and history coverage.')
+        finish=possible[-1]+pd.Timedelta(hours=24)
+        targets=frame.index[frame.train_eligible&frame.target.notna()&training_mask(frame.index,start,finish)]
+        if len(targets)<100:raise ValueError('Not enough training history before the development period')
+        count=min(672,max(96,int(len(targets)*.2)),len(targets)-48)
+        return possible,finish,targets,targets[-count]
+
+    def period(left,finish,basis,possible):
+        issues=[t for t in origins(left,finish,settings) if t.floor('h') in possible and t+pd.Timedelta(hours=24)<=finish]
         if len(issues)>16:issues=[issues[i] for i in np.linspace(0,len(issues)-1,16,dtype=int)]
         progress('Preparing chronological stopping forecasts')
-        try:cc,_=cases(frame,left,finish,settings,kind,bank,progress=progress,cached_only=cached_only,issue_times=issues)
-        except ValueError:cc=[]
-        basis='issued'
-        if len({c['origin'].date() for c in cc})<3:
-            progress('Using prepared historical weather for stopping: too few archived issues are available')
-            cc,_=cases(frame,left,finish,settings,kind,bank,basis='historical',progress=progress,issue_times=issues)
-            basis='historical'
+        cc,_=cases(frame,left,finish,settings,kind,bank,basis=basis,progress=progress,cached_only=cached_only,issue_times=issues)
+        if basis=='issued' and len({c['origin'].date() for c in cc})<3:
+            raise ValueError('Too few archived issues for stopping.')
         if not cc:raise ValueError('No complete stopping forecasts. Prepare a longer training period.')
-        return {'start':left,'end':finish,'cases':cc,'weather_basis':basis}
-    recent=period(left,finish);folds=[]
+        return {'start':left,'end':finish,'cases':cc,'weather_basis':'ERA5 reanalysis' if kind=='solar' else basis}
+
+    recent=None
+    if kind=='load':
+        basis='issued'
+        possible,finish,targets,left=bounds(basis)
+        try:recent=period(left,finish,basis,possible)
+        except ValueError:
+            progress('Using prepared historical weather for stopping: too few archived issues are available')
+    if recent is None:
+        basis='historical'
+        possible,finish,targets,left=bounds(basis)
+        recent=period(left,finish,basis,possible)
+    folds=[]
     before=targets[targets+pd.Timedelta(hours=1)<=left]
     if len(before)>=240:
         earlier_left=before[-min(672,max(96,int(len(before)*.2)))]
         try:
-            earlier=period(earlier_left,left)
-            if earlier['weather_basis']==recent['weather_basis']:folds.append(earlier)
+            folds.append(period(earlier_left,left,basis,possible))
         except ValueError:pass
     folds.append(recent.copy());recent['folds']=folds
     return recent

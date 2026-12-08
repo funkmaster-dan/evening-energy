@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.0
+
+- Fit consumption and solar models with Open-Meteo ERA5 reanalysis. Solar also uses ERA5 for model selection and calibration. Final validation uses archived issued forecasts.
+- Sample consumption training issues across the full prepared history and gradually reduce the weight of readings older than one year.
+- Use available ERA5 coverage to select consumption stopping windows when archived forecasts are sparse. Keep recent measured consumption in the clock profile while ERA5 data is pending.
+- Prepare consumption and solar datasets again before retraining.
+
 ## v1.4.0
 
 - Schedule automatic training for consumption, solar and battery models. Successful runs activate the new model, and pending manual candidates pause automatic training.

@@ -88,6 +88,23 @@ class ForecastPolicy(unittest.TestCase):
         self.assertEqual(list(x),LOAD_FEATURES)
         self.assertEqual(x.lag1.iloc[0],247)
         self.assertTrue(np.isnan(x.lag24.iloc[0]))
+    def test_clock_profile_uses_recent_measurements_without_era5(self):
+        from app.datasets import FEATURES
+        from app.load_training import feature_rows
+
+        origin=pd.Timestamp('2026-02-01',tz='UTC')
+        index=pd.date_range(origin-pd.Timedelta(days=35),origin,freq='h')
+        frame=pd.DataFrame(1.,index=index,columns=FEATURES)
+        frame=frame.assign(target=1.,measurement_valid=index<origin,train_eligible=index<origin)
+        recent=(index>=origin-pd.Timedelta(days=5))&(index<origin)
+        frame.loc[recent,'target']=3.
+        live=feature_rows(frame,origin,index[-1:],'UTC')
+        frame.loc[recent,'train_eligible']=False
+        frame.loc[recent,['temperature_2m','shortwave_radiation']]=np.nan
+        replay=feature_rows(frame,origin,index[-1:],'UTC')
+        self.assertEqual(live.clock_profile.iloc[0],1.25)
+        self.assertEqual(replay.clock_profile.iloc[0],live.clock_profile.iloc[0])
+
     def test_calibration_orders_then_clips_and_zeroes_darkness(self):
         q=ordered({'low':[-2,1],'middle':[1,2],'high':[0,3]},[0,72],{'pooled':{'low':5,'middle':-2,'high':0}},[False,True])
         self.assertTrue(q['low'][0]<=q['middle'][0]<=q['high'][0]);self.assertEqual(q['low'][0],0);self.assertEqual(q['high'][1],0)

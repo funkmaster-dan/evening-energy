@@ -41,10 +41,12 @@ def feature_rows(frame,origin,hours,timezone,profile_days=28,omit=(),_quality_ap
         valid=dup.value.notna().to_numpy()&(pd.DatetimeIndex(dup.utc).asi8<(origin_index-pd.Timedelta(hours=SETTLEMENT_HOURS)).asi8)
         total+=np.where(valid,dup.value.to_numpy(),0);count+=valid
         x[f'clock{d}']=np.divide(total,count,out=np.full(len(x),np.nan),where=count>0).astype(np.float32)
-    # Profiles are small (48 groups per origin) and exclude only completed away days.
+    # The clock profile uses settled meter readings independently of fitting weather.
     profiles=np.full((len(origins),48),np.nan)
     local_history=grid.tz_convert(settings.timezone)
-    eligible_profile=f.get('train_eligible',f.target.notna()).fillna(False).to_numpy(dtype=bool)&y.notna().to_numpy()
+    profile_flag='measurement_valid' if 'measurement_valid' in f else 'train_eligible'
+    measured=f.get(profile_flag,f.target.notna())
+    eligible_profile=measured.fillna(False).to_numpy(dtype=bool)&y.notna().to_numpy()
     keys=local_history.hour+24*(local_history.dayofweek>=5)
     for k in range(48):
         selected=(keys==k)&eligible_profile;values=y.loc[selected].to_numpy();times=grid[selected].asi8
@@ -83,6 +85,7 @@ def feature_rows(frame,origin,hours,timezone,profile_days=28,omit=(),_quality_ap
             positions=np.flatnonzero(np.isin(oi,indices))
             if not len(positions):continue
             prefix=f.copy()
+            prefix[profile_flag]=measured
             raw_sources=frame.attrs.get('context_sources')
             sources=raw_sources.reindex(prefix.index).copy() if raw_sources is not None else None
             context=prefix.get('context_target',prefix.target).copy();combined_mask=pd.Series(False,index=prefix.index)
@@ -97,7 +100,7 @@ def feature_rows(frame,origin,hours,timezone,profile_days=28,omit=(),_quality_ap
                 else:
                     # Historical exclusions were not yet known to this issue.
                     restore=mask&prefix.get('quality_flags',pd.Series('',index=prefix.index)).isin(['implausible_flat_load','frozen_power_run','sensor_fault'])
-                    prefix.loc[restore,'train_eligible']=True
+                    prefix.loc[restore,profile_flag]=True
             if sources is not None:
                 from .datasets import splice
                 from .quality import physical

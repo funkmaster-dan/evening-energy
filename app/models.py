@@ -19,6 +19,10 @@ def train(settings,dataset_id,progress):
     summary=read_json('dataset-'+dataset_id)
     if not summary or not summary['sufficient']: raise ValueError('Build a sufficient dataset first.')
     if summary.get('quality',{}).get('policy')!=QUALITY_POLICY:raise ValueError('Prepare this dataset again for the current cleaning policy.')
+    if summary['kind'] in ('load','solar'):
+        from .sources import REANALYSIS_SOURCE
+        if summary.get('weather_source')!=REANALYSIS_SOURCE:
+            raise ValueError('Prepare data again to use ERA5 reanalysis for training.')
     if summary.get('model_settings') is not None and summary['model_settings']!=signature(settings,summary['kind'],summary.get('bank_id')):
         raise ValueError('Model inputs have changed. Prepare data again.')
     if read_json('candidate-'+dataset_id): raise ValueError('Promote or delete the existing candidate before calibrating again.')

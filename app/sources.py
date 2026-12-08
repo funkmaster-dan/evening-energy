@@ -127,33 +127,44 @@ class HomeAssistant:
         result=pd.DataFrame(cols,index=grid);result.attrs={'sensors':info,'raw':pd.DataFrame(raw_cols,index=grid),'evidence_limit':'Raw history only where retained by recorder; expired gaps remain missing'}
         return result
 
-class Weather:
-    def __init__(self, settings): self.s=settings
+REANALYSIS_SOURCE = 'Open-Meteo ERA5 reanalysis'
 
-    def fetch(self, start, end, historical=False):
-        start=pd.Timestamp(start); end=pd.Timestamp(end)
-        key=f'weather-v3-{self.s.latitude:.4f}-{self.s.longitude:.4f}-{start.date()}-{end.date()}-{historical}'
-        file=DATA/(key+'.pkl')
-        if file.exists() and (historical or time.time()-file.stat().st_mtime<1200): return pd.read_pickle(file)
-        params={'latitude':self.s.latitude,'longitude':self.s.longitude,'hourly':'temperature_2m,shortwave_radiation,direct_normal_irradiance,diffuse_radiation','timezone':'UTC','start_date':str(start.date()),'end_date':str(end.date())}
-        # Reanalysis through two days ago; use the forecast API's past_days coverage for the tail.
-        chunks=[]
-        cutoff=pd.Timestamp.now(tz='UTC').normalize()-pd.Timedelta(days=2)
-        ranges=[(start,min(end,cutoff-pd.Timedelta(days=1)),True),(max(start,cutoff),end,False)] if historical else [(start,end,False)]
-        for left,right,archive in ranges:
-            if left>right: continue
-            q={**params,'start_date':str(left.date()),'end_date':str((right+pd.Timedelta(days=1)).date())}
-            url='https://archive-api.open-meteo.com/v1/archive' if archive else 'https://api.open-meteo.com/v1/forecast'
-            with httpx.Client(timeout=120) as c:
-                for attempt in range(3):
-                    r=c.get(url,params=q)
-                    if r.status_code!=429: break
-                    time.sleep(3*(attempt+1))
-                r.raise_for_status(); h=r.json()['hourly']
-            f=pd.DataFrame(h); f.index=pd.to_datetime(f.pop('time'),utc=True); chunks.append(f)
-        if not chunks: raise ValueError('No weather data for that period')
-        f=pd.concat(chunks).sort_index(); f=f[~f.index.duplicated(keep='last')]; f=weather_intervals(f); f.to_pickle(file)
-        return f
+
+def reanalysis_weather(settings, start, end, bank=None):
+    columns = ['temperature_2m', 'shortwave_radiation']
+    geometry = {}
+    prefix = 'load-era5'
+    if bank is not None:
+        columns.append('global_tilted_irradiance')
+        geometry = {'tilt': bank.tilt, 'azimuth': (bank.azimuth % 360) - 180}
+        prefix = f'solar-era5-{bank.tilt:g}-{bank.azimuth:g}'
+    first = pd.Timestamp(start).date()
+    # ERA5 takes about five days to publish. The interval conversion needs its closing endpoint.
+    latest = (pd.Timestamp.now(tz='UTC') - pd.Timedelta(days=5)).date()
+    last = min(pd.Timestamp(end).ceil('h').date(), latest)
+    path = DATA / f'{prefix}-{settings.latitude:.6f}-{settings.longitude:.6f}-{first}-{last}.pkl'
+    if first > last:
+        weather = pd.DataFrame(columns=columns, index=pd.DatetimeIndex([], tz='UTC'), dtype=float)
+    elif path.exists():
+        weather = pd.read_pickle(path)
+    else:
+        params = {'latitude': settings.latitude, 'longitude': settings.longitude, 'models': 'era5',
+                  'hourly': ','.join(columns), 'timezone': 'UTC', 'start_date': str(first), 'end_date': str(last), **geometry}
+        with httpx.Client(timeout=120) as client:
+            for attempt in range(4):
+                response = client.get('https://archive-api.open-meteo.com/v1/archive', params=params)
+                if response.status_code not in (429, 500, 502, 503, 504) or attempt == 3:
+                    break
+                time.sleep(3 * (attempt + 1))
+            response.raise_for_status()
+            weather = pd.DataFrame(response.json()['hourly'])
+        weather.index = pd.to_datetime(weather.pop('time'), utc=True)
+        # Retry an archive day on the next preparation if it has only partially arrived.
+        complete = weather[columns].notna().all().all()
+        weather = weather_intervals(weather[columns])
+        if complete:
+            weather.to_pickle(path)
+    return weather.rename(columns={'global_tilted_irradiance': 'tilted_irradiance'}) if bank is not None else weather
 
 SCHOOL_ROOT='https://raw.githubusercontent.com/pmcau/AustralianHolidays/main/src/AustralianHolidays/'
 class Calendar:
@@ -318,7 +329,9 @@ def solar_weather(settings,bank,start,end,historical=False,issued_at=None,cached
     # Allow for global-model publication after initialization, rather than using
     # a run whose results would not yet have been available at the issue time.
     run=archived_run(issued_at) if issued_at is not None else None
-    mode=run.strftime('%Y%m%d%H') if run is not None else ('history' if historical else 'live')
+    if historical and run is None:
+        return reanalysis_weather(settings,start,end,bank)
+    mode=run.strftime('%Y%m%d%H') if run is not None else 'live'
     model=settings.weather_model
     prefix=f'solar-weather-v3-{settings.latitude:.6f}-{settings.longitude:.6f}-{bank.tilt:g}-{bank.azimuth:g}-{model}-{mode}-'
     if mode == 'live' and not cached_only:
@@ -326,7 +339,7 @@ def solar_weather(settings,bank,start,end,historical=False,issued_at=None,cached
         return live_weather(prefix,start,end,columns,lambda left,right: fetch_solar_weather(settings,bank,left,right))
     key=f'{prefix}{start.strftime("%Y%m%d%H")}-{end.strftime("%Y%m%d%H")}'
     path=DATA/(key+'.pkl')
-    if path.exists() and (historical or run is not None or time.time()-path.stat().st_mtime<1200):
+    if path.exists() and (run is not None or time.time()-path.stat().st_mtime<1200):
         return pd.read_pickle(path)
     if run is not None:
         for version in ('v3','v2'):
@@ -335,32 +348,29 @@ def solar_weather(settings,bank,start,end,historical=False,issued_at=None,cached
                 frame=pd.read_pickle(cached)
                 if frame.index.min()<=start and frame.index.max()>=end-pd.Timedelta(hours=1) and frame.attrs.get('run')==run.isoformat():return frame
     if cached_only:raise ValueError('Archived solar weather is not cached')
-    result=fetch_solar_weather(settings,bank,start,end,historical,run)
+    result=fetch_solar_weather(settings,bank,start,end,run)
     result.to_pickle(path)
     return result
 
 
-def fetch_solar_weather(settings,bank,start,end,historical=False,run=None):
+def fetch_solar_weather(settings,bank,start,end,run=None):
     model=settings.weather_model
-    live=run is None and not historical
+    live=run is None
     params={'latitude':settings.latitude,'longitude':settings.longitude,'hourly':'temperature_2m,shortwave_radiation,global_tilted_irradiance','timezone':'UTC','tilt':bank.tilt,'azimuth':(bank.azimuth%360)-180}
     if run is not None:
         ranges=[(start,end,'https://single-runs-api.open-meteo.com/v1/forecast')]
-    elif historical:
-        cutoff=pd.Timestamp.now(tz='UTC').normalize()-pd.Timedelta(days=2)
-        ranges=[(start,min(end,cutoff-pd.Timedelta(days=1)),'https://archive-api.open-meteo.com/v1/archive'),(max(start,cutoff),end,'https://api.open-meteo.com/v1/forecast')]
     else:
         ranges=[(start,end,'https://api.open-meteo.com/v1/forecast')]
     chunks=[]
     attempts=2 if live else 4
-    with httpx.Client(timeout=8 if live else 30 if run is not None else 120) as client:
+    with httpx.Client(timeout=8 if live else 30) as client:
         for left,right,url in ranges:
             if left>right: continue
             q={**params,'start_date':str(left.date()),'end_date':str((right+pd.Timedelta(days=1)).date())}
             if run is not None:
                 q.pop('start_date'); q.pop('end_date')
                 q.update(models=model,run=run.strftime('%Y-%m-%dT%H:%M'),forecast_days=7)
-            elif 'archive-api' not in url: q['models']=model
+            else: q['models']=model
             for attempt in range(attempts):
                 response=client.get(url,params=q)
                 if response.status_code not in (429,500,502,503,504) or attempt==attempts-1: break
@@ -375,14 +385,14 @@ def fetch_solar_weather(settings,bank,start,end,historical=False,run=None):
     if not chunks: raise ValueError('No Open-Meteo solar weather in the requested period')
     result=pd.concat(chunks).sort_index(); result=result[~result.index.duplicated(keep='last')]
     result=weather_intervals(result)
-    result.attrs={'interval_policy':INTERVAL_POLICY,'run_basis':'Conservative archived initialization' if run is not None else 'Historical proxy' if historical else 'Stitched operational response; initialization unknown','irradiance_source':'Open-Meteo global_tilted_irradiance','weather_model':model,'run':run.isoformat() if run is not None else None,'publication_buffer_hours':12 if run is not None else None}
+    result.attrs={'interval_policy':INTERVAL_POLICY,'run_basis':'Conservative archived initialization' if run is not None else 'Stitched operational response; initialization unknown','irradiance_source':'Open-Meteo global_tilted_irradiance','weather_model':model,'run':run.isoformat() if run is not None else None,'publication_buffer_hours':12 if run is not None else None}
     return result
 
 
 def consumption_weather(settings,start,end,historical=False,issued_at=None,cached_only=False):
     """Selected-model weather runs without any panel geometry dependency."""
     if issued_at is None:
-        return Weather(settings).fetch(start,end,historical=True) if historical else forecast_weather(settings,start,end,settings.weather_model)
+        return reanalysis_weather(settings,start,end) if historical else forecast_weather(settings,start,end,settings.weather_model)
     run=archived_run(issued_at)
     path=DATA/f'load-weather-v2-{settings.latitude:.6f}-{settings.longitude:.6f}-{settings.weather_model}-{run.strftime("%Y%m%d%H")}.pkl'
     if path.exists():return pd.read_pickle(path)

@@ -1,4 +1,4 @@
-"""Bounded local training and shared issued-weather validation."""
+"""Local training and shared issued-weather validation."""
 import os,time
 import joblib,lightgbm as lgb,numpy as np,pandas as pd
 from .config import DATA,read_json,write_json
@@ -7,8 +7,11 @@ from .forecast_policy import (FEATURE_SCHEMA,archived_run,ordered,diagnostics,fi
 from .datasets import FEATURES,SOLAR_FEATURES,LEGACY_SOLAR_FEATURES,features,bank_features
 from .quality import QUALITY_POLICY,LOAD_PIPELINE,dark_hours
 from .load_splits import training_mask
+from .sources import REANALYSIS_SOURCE
 
 BASE=dict(num_leaves=31,max_depth=5,min_child_samples=100,learning_rate=.05,reg_lambda=2.,reg_alpha=.1,subsample=.9,colsample_bytree=.9)
+FULL_WEIGHT_DAYS = 365
+WEIGHT_HALF_LIFE_DAYS = 365
 
 def usable_columns(kind,frame=None):
     extra=[c for c in frame.columns if c.startswith('bank_irradiance_')] if frame is not None else []
@@ -84,7 +87,7 @@ def make_case(frame,origin,end,settings,kind,bank=None,basis='issued',calendar=N
     charge_start=next_charge_start(origin,settings) if kind=='load' else None
     return {'origin':origin,'hours':index,'x':x.reset_index(drop=True),'actual':actual,'valid':valid,'daylight':~dark,
             'daily_end':daily_end,'end':end,'charge_start':charge_start,'weather_basis':basis,'archive':basis=='issued',
-            'weather_metadata':weather.attrs if weather is not None else {'basis':'historical proxy'},'quiet':frame.get('quiet_regime',pd.Series(False,index=frame.index)).reindex(index).fillna(False).to_numpy(bool)}
+            'weather_metadata':weather.attrs if weather is not None else {'basis':REANALYSIS_SOURCE},'quiet':frame.get('quiet_regime',pd.Series(False,index=frame.index)).reindex(index).fillna(False).to_numpy(bool)}
 
 def cases(frame,start,end,settings,kind,bank=None,basis='issued',progress=lambda s:None,cached_only=False,issue_times=None):
     from types import SimpleNamespace
@@ -212,7 +215,7 @@ def paired_bootstrap(new,old):
 
 
 def fitting_rows(frame,start,end,settings,kind,progress):
-    """Use prepared history only. Bound load origin expansion before allocating it."""
+    """Use prepared history only, sampling load origins across the full split."""
     from .load_training import feature_rows
     if kind=='solar':
         times=frame.index[training_mask(frame.index,start,end)&frame.train_eligible&frame.target.notna()&~frame.full_dark.astype(bool)]
@@ -220,12 +223,12 @@ def fitting_rows(frame,start,end,settings,kind,progress):
         # Historical weather has no forecast initialization or lead time.
         x[['lead_hours','weather_run_age']]=np.nan
     else:
-        limit=max(24,int(os.getenv('ENERGY_FIT_ORIGINS','240')))
-        anchors=pd.date_range(pd.Timestamp(start).ceil('D'),end-pd.Timedelta(hours=73),freq='4D')[-(limit-14):]
-        recent=pd.date_range(max(pd.Timestamp(start).ceil('D'),end.floor('D')-pd.Timedelta(days=17)),end-pd.Timedelta(hours=73),freq='D')
-        days=anchors.union(recent).sort_values()
-        origins=pd.DatetimeIndex([(day+pd.Timedelta(hours=(day.dayofyear%4)*6)).floor('h') for day in days])
-        origins=origins[origins+pd.Timedelta(hours=73)<=end]
+        first=start.ceil('h')
+        anchors=pd.date_range(first.ceil('D'),end,freq='4D',inclusive='left')
+        recent=pd.date_range(max(first.ceil('D'),end.floor('D')-pd.Timedelta(days=17)),end,freq='D',inclusive='left')
+        days=anchors.union(recent)
+        origins=(days+pd.to_timedelta((days.dayofyear%4)*6,unit='h')).union(pd.DatetimeIndex([first]))
+        origins=origins[origins+pd.Timedelta(hours=1)<=end]
         issues=origins.repeat(73);times=issues+pd.to_timedelta(np.tile(np.arange(73),len(origins)),unit='h')
         target=frame.reindex(times)
         eligible=training_mask(times,start,end)&target.train_eligible.fillna(False).to_numpy(bool)&target.target.notna().to_numpy()
@@ -239,10 +242,19 @@ def fitting_rows(frame,start,end,settings,kind,progress):
     return x,target.target.to_numpy(float),times,target.derived_method.fillna('').to_numpy()
 
 
-def fit_heads(x,y,times,methods,kind,development,settings,progress):
+def fitting_weights(times, methods, cutoff):
+    weight = np.ones(len(times))
+    weight[methods == 'interpolation'] *= .25
+    age_days = (cutoff - times) / pd.Timedelta(days=1)
+    excess_days = np.maximum(age_days - FULL_WEIGHT_DAYS, 0)
+    weight *= np.exp2(-excess_days / WEIGHT_HALF_LIFE_DAYS)
+    return weight / weight.mean()
+
+
+def fit_heads(x,y,times,methods,kind,development,settings,progress,training_end):
     """At most two chronological probes per head, then one complete refit."""
     from .fitting import EnergyValidation
-    weight=np.ones(len(y));weight[methods=='interpolation']*=.25;weight/=weight.mean()
+    weight=fitting_weights(times,methods,training_end)
     ceiling=min(4000,max(1,int(os.getenv('ENERGY_TRAIN_TREES','2000'))))
     params={**BASE,'n_estimators':ceiling,'n_jobs':max(1,int(os.getenv('ENERGY_TRAIN_THREADS','2'))),
             'subsample_freq':1,'random_state':42,'verbosity':-1,'deterministic':True,'force_col_wise':True}
@@ -255,7 +267,8 @@ def fit_heads(x,y,times,methods,kind,development,settings,progress):
         if early.sum()<48:raise ValueError('Not enough fitting rows before the stopping period. Prepare more training history.')
         vx=validation.x.reindex(columns=x.columns).astype(np.float32);probes={};details={}
         child=min(BASE['min_child_samples'],max(10,int(early.sum())//20))
-        training=lgb.Dataset(x.loc[early],label=y[early],weight=weight[early])
+        probe_weight=fitting_weights(times[early],methods[early],fold['start'])
+        training=lgb.Dataset(x.loc[early],label=y[early],weight=probe_weight)
         stopping=lgb.Dataset(vx,label=validation.y,reference=training)
         for key,alpha in heads:
             point=key in ('middle','mean')
@@ -311,7 +324,7 @@ def run(settings,summary,d,progress):
         if len(cc)>16:cc=[cc[i] for i in np.linspace(0,len(cc)-1,16,dtype=int)]
         folds.append({**fold,'cases':cc})
     development={**folds[-1],'folds':folds}
-    models,probe_sets,iterations,curves,validations=fit_heads(x,y,times,methods,kind,development,settings,progress)
+    models,probe_sets,iterations,curves,validations=fit_heads(x,y,times,methods,kind,development,settings,progress,d['train_end'])
     choices=[];all_predictions=[]
     folds=development.get('folds',[development])
     for fold,probes,validation in zip(folds,probe_sets,validations):
@@ -395,7 +408,8 @@ def run(settings,summary,d,progress):
         'training_start':str(d['start']),'training_end':str(d['train_end']),
         'validation_start':str(d['val_start']),'validation_end':str(d['end']),'point_method':point_method,
         'calibration':calibration,'correction':None,'irradiance_cutoff':0,'sampling_rho':dependence['rho'],'sampling_dependence':dependence,
-        'weather_basis':'Prepared historical weather for fitting; saved issued-weather replay for assessment',
+        'weather_basis':f'{REANALYSIS_SOURCE} for fitting; saved issued-weather replay for assessment',
+        'training_age_weight':{'full_weight_days':FULL_WEIGHT_DAYS,'half_life_days':WEIGHT_HALF_LIFE_DAYS},
         'parameters':{**BASE,'min_child_samples':models['middle'].get_params()['min_child_samples']},'iterations':iterations,'learning_curves':curves,'split_manifest':manifest,'point_selection':choices,'stopping_weather':development['weather_basis'],
         'effective_training_target_start':times.min().isoformat(),
         'effective_training_target_end':(times.max()+pd.Timedelta(hours=1)).isoformat(),

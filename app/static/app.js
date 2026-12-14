@@ -202,7 +202,7 @@ function forecastTotals(rows,horizon,metrics=[['Home use','load_point'],['Solar 
 }
 function batteryReview(){
  const review=state.battery_outcomes,rows=review?.records||[],metrics=review?.plans?.[socPlan]||{};
- const labels={schedule_success:'All targets and limits met',delivered:'Window target met',reserve_breached:'Below reserve',minimum_reached:'Minimum charge reached',unexpected_import:'Grid allowance exceeded'};
+ const labels={schedule_success:'All targets and limits met',delivered:'Window target met',reserve_breached:'Below reserve',minimum_reached:'Minimum charge reached',unexpected_import:'Chance of unplanned grid use'};
  const percent=v=>fmt(v*100,1)+'%';
  const value=(r,k,unit)=>!(k in r)?'Pending':r[k]==null?'Missing':fmt(r[k],2)+unit;
  const time=t=>new Date(t).toLocaleString('en-AU',{timeZone:config.timezone,day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -219,7 +219,7 @@ function batteryReview(){
 function batteryOutcomes(projection){
  const o=projection?.outcomes;
  if(!o||!state.forecast.ready)return '';
- const metrics=[['All targets and limits met',o.schedule_success_probability],['All exports without new or worse shortfalls',o.export_success_probability],['Below reserve',o.reserve_breach_probability],['Minimum charge reached',o.minimum_soc_probability],['Grid allowance exceeded',o.unexpected_import_probability],['All exports delivered',o.export_delivery_probability]];
+ const metrics=[['All targets and limits met',o.schedule_success_probability],['All exports without new or worse shortfalls',o.export_success_probability],['Below reserve',o.reserve_breach_probability],['Minimum charge reached',o.minimum_soc_probability],['Chance of unplanned grid use',o.unexpected_import_probability],['All exports delivered',o.export_delivery_probability]];
  const labels=metrics.filter(([,v])=>v!=null).map(([name,v])=>[name,fmt(100*v,1)+'%']);
  if(o.expected_soc_at_next_charge!=null)labels.push(['Average charge at start of grid charging',fmt(o.expected_soc_at_next_charge,1)+'%']);
  const windows=projection.export_windows||[];

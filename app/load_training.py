@@ -6,6 +6,9 @@ from .forecast_policy import ordered,model_columns,SETTLEMENT_HOURS
 from .quality import LOAD_PIPELINE,LEGACY_LOAD_PIPELINE,QUALITY_POLICY,flat_run_known_at
 
 LOAD_FEATURES=FEATURES+['month','lead_hours','heating','cooling']+[f'lag{h}' for h in (1,2,3,24,48,168)]+[f'mean{h}' for h in (3,6,24,168)]+['std24']+[f'clock{d}' for d in (1,2,7,14)]+['clock_profile','weather_run_age']
+TREND_FEATURES=['profile_delta_6h','profile_delta_24h']
+THERMAL_FEATURES=['temperature_mean_24h','heating_degree_hours_24h','cooling_degree_hours_24h']
+LOAD_FEATURES+=TREND_FEATURES+THERMAL_FEATURES
 QKEYS=('low','middle','high')
 
 def feature_rows(frame,origin,hours,timezone,profile_days=28,omit=(),_quality_applied=False,legacy=False):
@@ -65,6 +68,24 @@ def feature_rows(frame,origin,hours,timezone,profile_days=28,omit=(),_quality_ap
                 values=y.loc[recent| (same&(keys==k))]
                 if values.count()>=2:profiles[j,int(k)]=values.mean()
     key=local.hour+24*(local.dayofweek>=5);x['clock_profile']=profiles[oi,key].astype(np.float32)
+    # Compare settled usage with the normal weekday/weekend profile at each
+    # recent local hour. The same issue-time deltas apply to every lead.
+    recent=origins.repeat(24)-pd.to_timedelta(np.tile(np.arange(1,25)+SETTLEMENT_HOURS,len(origins)),unit='h')
+    clocks=recent.tz_convert(timezone)
+    recent_keys=np.asarray(clocks.hour+24*(clocks.dayofweek>=5)).reshape(-1,24)
+    normal=np.take_along_axis(profiles,recent_keys,axis=1)
+    delta=y.reindex(recent).to_numpy(dtype=float).reshape(-1,24)-normal
+    for h in (6,24):
+        count=np.isfinite(delta[:,:h]).sum(axis=1)
+        trend=np.divide(np.nansum(delta[:,:h],axis=1),count,out=np.full(len(origins),np.nan),where=count>=.75*h)
+        x[f'profile_delta_{h}h']=trend[oi]
+
+    # After issue time the temperature series comes from that issue's forecast.
+    temp=f.temperature_2m.shift(1)
+    thermal=pd.DataFrame({'temperature_mean_24h':temp.rolling(24).mean(),
+                          'heating_degree_hours_24h':(18-temp).clip(lower=0).rolling(24).sum(),
+                          'cooling_degree_hours_24h':(temp-24).clip(lower=0).rolling(24).sum()})
+    x[THERMAL_FEATURES]=thermal.reindex(target_index).to_numpy()
     for group in omit:
         columns=[c for c in x if c.startswith('lag')] if group=='lags' else [c for c in x if c.startswith('mean') or c=='std24'];x[columns]=np.nan
     x['weather_run_age']=np.nan
@@ -110,7 +131,7 @@ def feature_rows(frame,origin,hours,timezone,profile_days=28,omit=(),_quality_ap
             if 'quality_flags' in prefix:context=context.mask(prefix.quality_flags.eq('reviewed_exclusion'))
             prefix['context_target']=context
             prefix.attrs={}
-            x.iloc[positions]=feature_rows(prefix,origin_index[positions],target_index[positions],timezone,profile_days,omit,True,legacy).to_numpy()
+            x.iloc[positions]=feature_rows(prefix,origin_index[positions],target_index[positions],timezone,profile_days,omit,True,legacy)[x.columns].to_numpy()
     return x[LOAD_FEATURES].astype(np.float32)
 
 class LoadPredictor:
@@ -148,12 +169,17 @@ def train_load(settings,summary,d,progress):
     return run(settings,summary,d,progress)
 
 
-def legacy_feature_rows(frame,case,settings):
-    """Original lag semantics, with the same settled information as new models."""
+def replay_feature_rows(frame,case,settings,legacy=False):
+    """Rebuild saved cases with their original forecast weather and settled history."""
     origin=case['origin'];hours=case['hours'];attrs=frame.attrs.copy()
     past=frame.loc[(frame.index<origin.floor('h'))&(frame.index>=origin-pd.Timedelta(days=58))].copy()
     past['context_target']=past.get('context_target',past.target)
     past.loc[past.index+pd.Timedelta(hours=1)>origin-pd.Timedelta(hours=SETTLEMENT_HOURS),'context_target']=np.nan
     future=frame.reindex(hours).copy();future[FEATURES]=case['x'][FEATURES].to_numpy();future['target']=np.nan;future['context_target']=np.nan
     past.attrs={};future.attrs={};safe=pd.concat([past,future]);safe.attrs=attrs
-    return feature_rows(safe,origin.floor('h'),hours,settings.timezone,legacy=True)
+    x=feature_rows(safe,origin.floor('h'),hours,settings.timezone,legacy=legacy)
+    x['weather_run_age']=case['x']['weather_run_age'].to_numpy()
+    return x
+
+def legacy_feature_rows(frame,case,settings):
+    return replay_feature_rows(frame,case,settings,legacy=True)

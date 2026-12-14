@@ -2,7 +2,7 @@
 import os,time
 import joblib,lightgbm as lgb,numpy as np,pandas as pd
 from .config import DATA,read_json,write_json
-from .forecast_policy import (FEATURE_SCHEMA,archived_run,ordered,diagnostics,fit_calibration,
+from .forecast_policy import (FEATURE_SCHEMA,archived_run,ordered,calibrated_point,diagnostics,fit_calibration,
                              recent_correction,LEAD_GROUPS,SETTLEMENT_HOURS)
 from .datasets import FEATURES,SOLAR_FEATURES,LEGACY_SOLAR_FEATURES,features,bank_features
 from .quality import QUALITY_POLICY,LOAD_PIPELINE,dark_hours
@@ -133,6 +133,7 @@ def predict(models,c,kind,point_method=None,calibration=None,cutoff=0,correction
     weight=method.get('baseline_weight',0)
     if weight:base=np.where(np.isfinite(base),base,head)
     point=head.copy() if weight==0 else weight*base+(1-weight)*head
+    if kind=='solar':point=calibrated_point(np.maximum(0,point),x.lead_hours,calibration)
     delta=recent_correction(records,c['origin'],x.lead_hours,correction,kind=='solar')
     point=point*delta if kind=='solar' else point+delta
     point=np.maximum(0,point)
@@ -192,13 +193,14 @@ def summarize(cases,predictions,settings,kind):
     return summary,energy,records
 
 def normalized(summary,reference,kind):
-    components=[];missing=[];bias=[]
+    components=[];missing=[];bias=[];weights=[]
     for label in (('overnight','24','48','72') if kind=='load' else ('daily','24','48','72')):
         a=summary.get(label,summary.get('horizons',{}).get(label,{}));b=reference.get(label,reference.get('horizons',{}).get(label,{}))
         if not a.get('samples') or not b.get('samples'):missing.append(label);continue
         # A fixed 0.05 kWh floor prevents a zero reference error from exploding a ratio.
+        weights.append(2 if label=='overnight' else 1)
         components.append(a['energy_mae_kwh']/max(.05,b['energy_mae_kwh']));bias.append(abs(a['energy_bias_kwh'])/max(.05,b['energy_mae_kwh']))
-    return {'score':float(np.mean(components)) if components else float('inf'),'absolute_bias_score':float(np.mean(bias)) if bias else float('inf'),'supported_components':len(components),'missing_components':missing,'denominator_floor_kwh':.05}
+    return {'score':float(np.average(components,weights=weights)) if components else float('inf'),'absolute_bias_score':float(np.average(bias,weights=weights)) if bias else float('inf'),'supported_components':len(components),'missing_components':missing,'denominator_floor_kwh':.05}
 
 def paired_bootstrap(new,old):
     common={r['origin']:r for r in old};pairs=[(r['origin'][:10],abs(r['error_kwh'])-abs(common[r['origin']]['error_kwh'])) for r in new if r['origin'] in common]
@@ -245,20 +247,26 @@ def fitting_rows(frame,start,end,settings,kind,progress):
 def fitting_weights(times, methods, cutoff):
     weight = np.ones(len(times))
     weight[methods == 'interpolation'] *= .25
+    issued=methods=='issued'
+    if issued.any():
+        # Repeated forecasts collectively count as one additional example per hour.
+        _,indices,counts=np.unique(times[issued].asi8,return_inverse=True,return_counts=True)
+        weight[issued]/=counts[indices]
     age_days = (cutoff - times) / pd.Timedelta(days=1)
     excess_days = np.maximum(age_days - FULL_WEIGHT_DAYS, 0)
     weight *= np.exp2(-excess_days / WEIGHT_HALF_LIFE_DAYS)
     return weight / weight.mean()
 
 
-def fit_heads(x,y,times,methods,kind,development,settings,progress,training_end):
+def fit_heads(x,y,times,methods,kind,development,settings,progress,training_end,*,base=BASE,search=False):
     """At most two chronological probes per head, then one complete refit."""
     from .fitting import EnergyValidation
     weight=fitting_weights(times,methods,training_end)
     ceiling=min(4000,max(1,int(os.getenv('ENERGY_TRAIN_TREES','2000'))))
-    params={**BASE,'n_estimators':ceiling,'n_jobs':max(1,int(os.getenv('ENERGY_TRAIN_THREADS','2'))),
+    params={**base,'n_estimators':ceiling,'n_jobs':max(1,int(os.getenv('ENERGY_TRAIN_THREADS','2'))),
             'subsample_freq':1,'random_state':42,'verbosity':-1,'deterministic':True,'force_col_wise':True}
     heads=[('middle',.5),('low',.1),('high',.9),('mean',None)]
+    if search:heads=[('middle',.5),('mean',None)]
     probe_sets=[];validations=[];losses={k:[] for k,_ in heads};fold_curves=[]
     folds=development.get('folds',[development])
     for i,fold in enumerate(folds):
@@ -266,7 +274,7 @@ def fit_heads(x,y,times,methods,kind,development,settings,progress,training_end)
         early=times+pd.Timedelta(hours=1)<=fold['start']
         if early.sum()<48:raise ValueError('Not enough fitting rows before the stopping period. Prepare more training history.')
         vx=validation.x.reindex(columns=x.columns).astype(np.float32);probes={};details={}
-        child=min(BASE['min_child_samples'],max(10,int(early.sum())//20))
+        child=min(base['min_child_samples'],max(10,int(early.sum())//20))
         probe_weight=fitting_weights(times[early],methods[early],fold['start'])
         training=lgb.Dataset(x.loc[early],label=y[early],weight=probe_weight)
         stopping=lgb.Dataset(vx,label=validation.y,reference=training)
@@ -288,13 +296,23 @@ def fit_heads(x,y,times,methods,kind,development,settings,progress,training_end)
             details[key]={'best_iteration':probe.best_iteration or ceiling,'stopping_rows':len(vx),'probe_fitting_rows':int(early.sum()),
                           'weather_basis':fold['weather_basis'],'sampled_loss':loss[::50].tolist()}
         probe_sets.append(probes);fold_curves.append(details)
+    def average_loss(key):
+        common=min(map(len,losses[key]))
+        average=np.mean([loss[:common] for loss in losses[key]],axis=0)
+        if kind=='solar' and key in ('middle','mean'):
+            # Short cloudy periods can favour an underfit, nearly flat forecast.
+            # Give slower learners proportionally more rounds before selection.
+            minimum=min(common,round(3/base['learning_rate']))
+            average[:minimum-1]=np.inf
+        return average
+    if search:return {key:float(average_loss(key).min()) for key in losses}
     models={};iterations={};curves={}
     for key,alpha in heads:
         # Compare the same iteration across both periods, rather than one noisy winner.
-        common=min(map(len,losses[key]));average=np.mean([loss[:common] for loss in losses[key]],axis=0)
+        average=average_loss(key)
         iteration=int(np.argmin(average))+1
         for probes in probe_sets:probes[key].best_iteration=iteration
-        cfg={**params,'min_child_samples':min(BASE['min_child_samples'],max(10,len(y)//20)),'n_estimators':iteration,'objective':'regression' if alpha is None else 'quantile','metric':'l2' if alpha is None else 'quantile'}
+        cfg={**params,'min_child_samples':min(base['min_child_samples'],max(10,len(y)//20)),'n_estimators':iteration,'objective':'regression' if alpha is None else 'quantile','metric':'l2' if alpha is None else 'quantile'}
         if alpha is not None:cfg['alpha']=alpha
         model=lgb.LGBMRegressor(**cfg);model.fit(x,y,sample_weight=weight)
         models[key]=model;iterations[key]=iteration
@@ -304,7 +322,7 @@ def fit_heads(x,y,times,methods,kind,development,settings,progress,training_end)
     return models,probe_sets,iterations,curves,validations
 
 
-def run(settings,summary,d,progress):
+def run(settings,summary,d,progress,*,evaluate_solar=False):
     from .models import signature,validate_artifact
     from .quality import effective_policy
     from .load_training import LoadPredictor,legacy_feature_rows
@@ -317,14 +335,29 @@ def run(settings,summary,d,progress):
     from .fitting import development_cases
     from .config import solar_banks
     bank=next((b for b in solar_banks(settings) if b.id==summary.get('bank_id')),None) if kind=='solar' else None
-    development=d.get('development') or development_cases(frame,d['start'],d['train_end'],settings,kind,bank,progress,cached_only=True)
+    development=d.get('development')
+    # Rebuild older solar splits from archived runs without contacting a weather service.
+    if not development or (kind=='solar' and 'training_issues' not in development):
+        development=development_cases(frame,d['start'],d['train_end'],settings,kind,bank,progress,cached_only=True)
     folds=[]
     for fold in development.get('folds',[development]):
         cc=fold['cases']
         if len(cc)>16:cc=[cc[i] for i in np.linspace(0,len(cc)-1,16,dtype=int)]
         folds.append({**fold,'cases':cc})
-    development={**folds[-1],'folds':folds}
-    models,probe_sets,iterations,curves,validations=fit_heads(x,y,times,methods,kind,development,settings,progress,d['train_end'])
+    development={**(development if kind=='solar' else folds[-1]),'folds':folds}
+    base=BASE
+    if kind=='solar':
+        from .solar_fitting import add_issued_rows,select_configuration,calibration_models,select_strength
+        rows=add_issued_rows((x,y,times,methods),development['training_issues'],d['train_end'])
+        x,y,times,methods=rows
+        configuration,base,search_results=select_configuration(rows,development,settings,progress,d['train_end'])
+    if kind=='load':
+        from .load_training import LOAD_FEATURES,replay_feature_rows
+        for group in [final_cases,*(fold['cases'] for fold in folds)]:
+            for case in group:
+                if not set(LOAD_FEATURES).issubset(case['x']):
+                    case['x']=replay_feature_rows(frame,case,settings)
+    models,probe_sets,iterations,curves,validations=fit_heads(x,y,times,methods,kind,development,settings,progress,d['train_end'],base=base)
     choices=[];all_predictions=[]
     folds=development.get('folds',[development])
     for fold,probes,validation in zip(folds,probe_sets,validations):
@@ -340,15 +373,22 @@ def run(settings,summary,d,progress):
                                 'energy_mae_per_day':energy_mae,'hourly_mae':hourly_mae})
     point_methods=[{'head':head,'baseline_weight':w} for head in heads for w in ((0,.5) if kind=='load' else (0,))]
     point_method=min(point_methods,key=lambda method:np.mean([c['score'] for c in choices if c['method']==method]))
-    chosen_predictions=[]
-    for c,q in zip(development['cases'],all_predictions[-1]):
-        learned=q['point'] if point_method['head']=='mean' else q[point_method['head']]
-        weight=point_method['baseline_weight']
-        point=learned if weight==0 else weight*c['x'].clock_profile.to_numpy()+(1-weight)*learned
-        chosen_predictions.append({**q,'point':point})
+    if kind=='solar':
+        progress('Checking solar bias on separate forecast periods')
+        frozen=calibration_models(models,rows,development['start'])
+        chosen_predictions=[predict(frozen,c,kind,point_method) for c in development['cases']]
+    else:
+        chosen_predictions=[]
+        for c,q in zip(development['cases'],all_predictions[-1]):
+            learned=q['point'] if point_method['head']=='mean' else q[point_method['head']]
+            weight=point_method['baseline_weight']
+            point=learned if weight==0 else weight*c['x'].clock_profile.to_numpy()+(1-weight)*learned
+            chosen_predictions.append({**q,'point':point})
     _,_,calibration_records=summarize(development['cases'],chosen_predictions,settings,kind)
     # Deduplicate target hours for both model kinds when assessing calibration evidence.
-    calibration=fit_calibration(calibration_records,solar=kind=='solar')
+    calibration=fit_calibration(calibration_records,grouped=kind=='solar',solar=kind=='solar')
+    if kind=='solar':
+        calibration,strength,strength_scores=select_strength(calibration,development['check'],frozen,point_method,settings)
     adjusted=[]
     if calibration_records:
         q=ordered({k:[r[k] for r in calibration_records] for k in ('low','middle','high')},
@@ -365,6 +405,10 @@ def run(settings,summary,d,progress):
     progress('Scoring saved issued-weather validation')
     pp=[predict(models,c,kind,point_method,calibration) for c in final_cases]
     result,energy,records=summarize(final_cases,pp,settings,kind)
+    if evaluate_solar:
+        from .solar_estimators import compare_points
+        return compare_points(settings,x,y,times,methods,d['train_end'],development,chosen_predictions,
+                              final_cases,pp,result,energy,point_method)
     old_records=[];old_energy=None;comparison=None;comparison_result=result;comparison_note=''
     old_path=DATA/(name+'.joblib');old_meta=read_json('model-'+name,{})
     if old_path.exists():
@@ -410,7 +454,7 @@ def run(settings,summary,d,progress):
         'calibration':calibration,'correction':None,'irradiance_cutoff':0,'sampling_rho':dependence['rho'],'sampling_dependence':dependence,
         'weather_basis':f'{REANALYSIS_SOURCE} for fitting; saved issued-weather replay for assessment',
         'training_age_weight':{'full_weight_days':FULL_WEIGHT_DAYS,'half_life_days':WEIGHT_HALF_LIFE_DAYS},
-        'parameters':{**BASE,'min_child_samples':models['middle'].get_params()['min_child_samples']},'iterations':iterations,'learning_curves':curves,'split_manifest':manifest,'point_selection':choices,'stopping_weather':development['weather_basis'],
+        'parameters':{**base,'min_child_samples':models['middle'].get_params()['min_child_samples']},'iterations':iterations,'learning_curves':curves,'split_manifest':manifest,'point_selection':choices,'stopping_weather':development['weather_basis'],
         'effective_training_target_start':times.min().isoformat(),
         'effective_training_target_end':(times.max()+pd.Timedelta(hours=1)).isoformat(),
         'feature_importance':dict(zip(x.columns,models['middle'].feature_importances_.tolist())),
@@ -418,7 +462,7 @@ def run(settings,summary,d,progress):
         'paired_bootstrap':{h:paired_bootstrap(paired_energy[h],old_energy[h]) for h in ('daily','overnight','24','48','72')} if comparison else {}}
     def counts(mask):
         mm=methods[mask]
-        return {'rows':len(mm),'measured':int(np.sum(mm=='')),'dark_derived':int(np.sum(mm=='dark_zero')),'interpolated':int(np.sum(mm=='interpolation'))}
+        return {'rows':len(mm),'measured':int(np.sum(mm=='')),'dark_derived':int(np.sum(mm=='dark_zero')),'interpolated':int(np.sum(mm=='interpolation')),'issued':int(np.sum(mm=='issued'))}
     metadata['target_counts_by_stage']={'fitting':counts(np.ones(len(y),bool)),'calibration':{'rows':len(calibration_records),'unique_target_hours':len({r['time'] for r in calibration_records})}}
     metadata['uncertainty_calibration']={'status':'residual-adjusted' if calibration else 'uncalibrated',
         'basis':manifest['calibration_basis'],'independently_selected':False,
@@ -428,7 +472,21 @@ def run(settings,summary,d,progress):
         part=frame.loc[training_mask(frame.index,d['start'],d['train_end'])&frame.train_eligible]
         metadata['hour_profile']={str(k):float(v) for k,v in part.target.groupby(part.index.tz_convert(settings.timezone).hour).mean().items()}
         if d['train_end']-times.max()>pd.Timedelta(days=7):metadata['history_warning']='The most recent usable fitting targets end '+str(times.max().date())+'. Check training dates and selected history sources.'
-    else:metadata['history_warning']='Short training history: use more history from the same panel layout when available.' if d['train_end']-d['start']<pd.Timedelta(days=90) else ''
+    else:
+        def period_info(period):
+            return {'start':str(period['start']),'end':str(period['end']),'issues':len(period['cases'])}
+        check=development['check']
+        manifest.update(stopping_start=str(folds[0]['start']),stopping_end=str(folds[-1]['end']),
+                        selection_periods=[period_info(f) for f in folds],calibration_period=period_info(development),
+                        correction_check=period_info(check) if check else None,
+                        calibration_basis='Issued forecasts after model selection. Final assessment excluded.')
+        metadata.update(configuration=configuration,configuration_search=search_results,
+                        point_correction_strength=strength,point_correction_scores=strength_scores)
+        note=(f'Point bias correction selected on later forecasts ({strength:.0%}).' if strength_scores else
+              'Point bias correction disabled because separate evidence was insufficient.')
+        metadata['uncertainty_calibration'].update(basis=manifest['calibration_basis'],independently_selected=bool(strength_scores),note=note)
+        metadata['weather_basis']=f'{REANALYSIS_SOURCE} and archived issued forecasts'
+        metadata['history_warning']='Short training history: use more history from the same panel layout when available.' if d['train_end']-d['start']<pd.Timedelta(days=90) else ''
     if comparison:
         change=normalized(comparison_result,old_summary,kind);metadata['assessment_primary_ratio']=change
         metadata['assessment_classification']='regression' if change['score']>1.02 else 'promising but insufficient evidence' if change['score']<.98 else 'no material change'

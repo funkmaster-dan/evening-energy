@@ -4,7 +4,6 @@ warnings.filterwarnings('ignore',message='X does not have valid feature names')
 import numpy as np, pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from .config import DATA, read_json, write_json, solar_banks, solar_configuration
-from .load_splits import training_mask
 from .quality import QUALITY_POLICY
 
 def metrics(y,p):
@@ -40,36 +39,19 @@ def train(settings,dataset_id,progress):
         write_json('candidate-'+dataset_id,metadata)
         return metadata
     elif kind=='battery':
-        power=f[settings.battery_power_entity]; soc=f[settings.battery_soc_entity]
-        # Positive delta SoC means charging. Align preceding-interval mean power with SoC delta.
-        dt=f.index.to_series().diff().dt.total_seconds()/3600
-        de=soc.diff()*settings.battery_capacity_kwh/100
-        energy=(power+power.shift(1))/2*dt
-        usable=(dt>0)&(dt<=0.12)&(soc>5)&(soc<97)&(soc.shift(1)>5)&(soc.shift(1)<97)&(energy.abs()>.025)&(de.abs()>.01)
-        tr=training_mask(f.index,d['start'],d['train_end'],'5min')&usable; va=(f.index>=d['val_start'])&usable
-        if tr.sum()<24: raise ValueError('Not enough changing SoC and power samples to calibrate battery efficiency.')
-        correlation=float(energy.loc[tr].corr(de.loc[tr])); sign=1 if correlation<0 else -1
-        # Normalize positive power to discharge.
-        e=energy*sign
-        charge=tr&(e<0)&(de>0); discharge=tr&(e>0)&(de<0)
-        if charge.sum()<10 or discharge.sum()<10: raise ValueError('Need both charge and discharge history to calibrate efficiency.')
-        charge_eta=float(de[charge].sum()/(-e[charge]).sum()); discharge_eta=float(e[discharge].sum()/(-de[discharge]).sum())
-        if not (.5<=charge_eta<=1.15 and .5<=discharge_eta<=1.15): raise ValueError(f'Efficiency does not match measured SoC: charge {charge_eta:.2f}, discharge {discharge_eta:.2f}. Check the power and SoC sensors.')
-        charge_eta=min(.995,charge_eta); discharge_eta=min(.995,discharge_eta)
-        predicted=np.where(e<0,-e*charge_eta,-e/discharge_eta)
-        actual=de.loc[va].to_numpy(); pred=predicted[va]
-        calibration={'charge_efficiency':charge_eta,'discharge_efficiency':discharge_eta,'power_sign':sign,'observed_charge_kw':round(float((-power.loc[tr]*sign).clip(lower=0).quantile(.995)),2),'observed_discharge_kw':round(float((power.loc[tr]*sign).clip(lower=0).quantile(.995)),2),'charge_samples':int(charge.sum()),'discharge_samples':int(discharge.sum()),'correlation':round(correlation,3)}
-        metadata.update(model='Measured power / SoC calibration',**calibration,metrics=metrics(actual,pred) if len(actual) else {},chart=validation_chart(f.index[va],actual,pred),metric_unit='kWh change')
-        baseline=None
-        if model_ready(settings,dataset_id,kind):
-            current=read_json('model-'+dataset_id); be=energy*current['power_sign']
-            baseline=np.where(be<0,-be*current['charge_efficiency'],-be/current['discharge_efficiency'])[va]
-        if not len(actual): raise ValueError('Need usable battery validation samples')
-        y=de
+        from .battery_calibration import calibrate, validate
+        calibration,energy,actual=calibrate(settings,d)
+
+        def evaluation(model):
+            predicted,windows=validate(model,energy,actual,settings.battery_capacity_kwh)
+            return dict(metrics=metrics(actual,predicted),cumulative_validation=windows,
+                        chart=validation_chart(actual.index,actual.to_numpy(),predicted))
+
+        baseline=evaluation(read_json('model-'+dataset_id)) if model_ready(settings,dataset_id,kind) else None
+        metadata.update(model='Battery session energy balance',**calibration,**evaluation(calibration),
+                        metric_unit='kWh change',comparison=baseline,validation_rows=len(actual),
+                        validation_start=d['val_start'].isoformat(),validation_end=d['end'].isoformat())
     else:raise ValueError('Unsupported model type')
-    metadata['validation_rows']=int(va.sum())
-    metadata['validation_start']=d['val_start'].isoformat(); metadata['validation_end']=d['end'].isoformat()
-    metadata['comparison']={'metrics':metrics(y.loc[va],baseline),'chart':validation_chart(f.index[va],y.loc[va].to_numpy(),baseline)} if baseline is not None else None
     write_json('candidate-'+dataset_id,metadata)
     return metadata
 

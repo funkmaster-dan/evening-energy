@@ -59,7 +59,19 @@ def score(settings):
     write_json('prospective-assessment',result);return result
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['collect','watch','score','compare','calibrate']);p.add_argument('--once',action='store_true');p.add_argument('--hours',type=float,default=24*28);p.add_argument('--promote',action='store_true');p.add_argument('--models',nargs='*');args=p.parse_args();settings=load_settings()
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['solar-residual','collect','watch','score','compare','calibrate']);p.add_argument('--once',action='store_true');p.add_argument('--hours',type=float,default=24*28);p.add_argument('--promote',action='store_true');p.add_argument('--models',nargs='*');args=p.parse_args();settings=load_settings()
+    if args.mode=='solar-residual':
+        import sys
+        from app.study import run
+        names=args.models or ['solar-'+b.id for b in solar_banks(settings)]
+        results={}
+        for name in names:
+            summary=read_json('dataset-'+name,{})
+            if summary.get('kind')!='solar':raise ValueError('Prepare a solar dataset for '+name)
+            data=pd.read_pickle(DATA/(name+'.pkl'))
+            results[name]=run(settings,summary,data,lambda msg:print(name,msg,file=sys.stderr),evaluate_solar=True)
+        print(json.dumps(results,indent=2,allow_nan=False))
+        return
     if args.mode=='compare':
         from app.assessment import aggregate
         result=aggregate(settings);print(json.dumps({k:v for k,v in result.items() if k not in ('candidate','existing')},indent=2));return

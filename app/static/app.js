@@ -1,13 +1,13 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 let config={},state={},setup={},powerSensors=[],socSensors=[],energySensors=[],selected=[],currentTab='dashboard',formLoaded=false,socPlan='middle',datesEdited=false;
-const titles={dashboard:['Energy overview','Consumption, solar and battery forecasts.'],datasets:['Models','Prepare history, train a candidate, then review the results.'],settings:['Settings','Home Assistant, solar panels, battery and charging schedules.']};
+const titles={dashboard:['Energy overview','Consumption, solar and battery forecasts.'],datasets:['Models','Calibrate all models together or review one at a time.'],settings:['Settings','Home Assistant, solar panels, battery and charging schedules.']};
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);
 const planName=k=>({none:'No export',low:'Conservative',middle:'Middle',high:'Optimistic'}[k]);
-const scenarioLabel=k=>({none:'Typical solar and consumption',low:'Lower solar · higher consumption',middle:'Typical solar and consumption',high:'Higher solar · lower consumption'}[k]);
-const hasScenarioRange=()=>Boolean(state.forecast?.ready&&state.forecast?.energy_period_forecast?.length);
+const scenarioLabel=k=>k==='none'?'Baseline':fmt(100*state.forecast?.scenarios?.[k]?.confidence,0)+'% target success';
+const hasScenarioRange=()=>Boolean(state.forecast?.ready&&state.forecast?.soc_projections?.[socPlan]?.outcomes);
 const socLineKey=()=>'soc_point';
-const socLineLabel=()=>'Battery charge - '+planName(socPlan)+' scenario';
+const socLineLabel=()=>'Median charge · '+planName(socPlan)+' plan';
 const colors={load:'#d19d53',solar:'#73995a',soc:'#376c50',temperature:'#527fa5',actual:'#73995a',predicted:'#b59055'};
 async function api(url,options={}){const r=await fetch('/api'+url,{...options,headers:{'Content-Type':'application/json',...options.headers}});let d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail));return d;}
 function toast(t){$('#toast').textContent=t;$('#toast').classList.add('show');setTimeout(()=>$('#toast').classList.remove('show'),5500);}
@@ -81,7 +81,7 @@ function drawChartHover(hoverState){
   let powerRows=chartRegistry.get('forecast-power').rows,power=powerRows[nearestIndex(powerRows.map(row=>Date.parse(row.time)),time)],soc=index===0?{soc_scenario_low:f.live?.soc??state.live.soc,soc_scenario_high:f.live?.soc??state.live.soc,soc_point:f.live?.soc??state.live.soc}:p[index-1];
   let flow=p[Math.min(index,p.length-1)];
   title=new Date(time).toLocaleString('en-AU',{timeZone:config.timezone,weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
-  body=tooltipMetric(m.percent?'Scenario consumption':'Home consumption',m.percent?flow.load_scenario_kw:(power.load_point??power.load_middle),'kW',m.percent?null:power.load_low,m.percent?null:power.load_high,'P10–P90')+tooltipMetric(m.percent?'Scenario solar':'Solar generation',m.percent?flow.solar_scenario_kw:(power.solar_point??power.solar_middle),'kW',m.percent?null:power.solar_low,m.percent?null:power.solar_high,'P10–P90')+tooltipMetric('Temperature',power.temperature_c,'°C')+tooltipMetric(socLineLabel(),soc[socLineKey()],'%',soc.soc_scenario_low,soc.soc_scenario_high)+tooltipMetric('Battery discharge',flow.battery_discharge_kw,'kW')+tooltipMetric('Grid export (scenario)',flow.battery_export_kw,'kW')+tooltipMetric('Grid import (scenario)',flow.grid_import_kw,'kW')+`<div class="tooltip-note">${esc(planName(socPlan))} plan · nearest forecast time</div>`;
+  body=tooltipMetric(m.percent?'Mean consumption':'Home consumption',m.percent?flow.load_scenario_kw:(power.load_point??power.load_middle),'kW',m.percent?null:power.load_low,m.percent?null:power.load_high,'P10–P90')+tooltipMetric(m.percent?'Mean solar':'Solar generation',m.percent?flow.solar_scenario_kw:(power.solar_point??power.solar_middle),'kW',m.percent?null:power.solar_low,m.percent?null:power.solar_high,'P10–P90')+tooltipMetric('Temperature',power.temperature_c,'°C')+tooltipMetric(socLineLabel(),soc[socLineKey()],'%',soc.soc_scenario_low,soc.soc_scenario_high,'P10–P90')+tooltipMetric('Mean battery discharge',flow.battery_discharge_kw,'kW')+tooltipMetric('Mean grid export',flow.battery_export_kw,'kW')+tooltipMetric('Mean grid import',flow.grid_import_kw,'kW')+`<div class="tooltip-note">${esc(planName(socPlan))} plan · nearest forecast time</div>`;
   }
  }else{
   index=m.useTime?nearestIndex(m.rows.map(r=>Date.parse(r.time)),time):Math.round((point.x-m.l)*(m.rows.length-1)/(m.w-m.l-m.r));
@@ -108,7 +108,7 @@ window.addEventListener('resize',hideChartHover);window.addEventListener('scroll
 
 function legend(items){return `<div class="legend">${items.map(([label,color])=>`<span><i style="background:${color}"></i>${esc(label)}</span>`).join('')}</div>`;}
 function jobLabel(label){if(label.startsWith('Calibrate ')){const id=label.slice('Calibrate '.length);return id==='solar-__combined'?'Training combined solar production':'Training: '+modelName(id);}return label;}
-function jobsHTML(){return (state.jobs||[]).filter(j=>j.status==='running'||j.status==='failed'&&Date.now()-new Date(j.finished_at)<600000).map(j=>`<article class="panel job ${j.status==='failed'?'warning':''}"><strong>${esc(jobLabel(j.label))}</strong><p>${esc(j.message)}</p>${j.status==='running'?'<div class="progress-track"><span></span></div>':''}</article>`).join('');}
+function jobsHTML(){return (state.jobs||[]).filter(j=>!j.model_results&&(j.status==='running'||j.status==='failed'&&Date.now()-new Date(j.finished_at)<600000)).map(j=>`<article class="panel job ${j.status==='failed'?'warning':''}"><strong>${esc(jobLabel(j.label))}</strong><p>${esc(j.message)}</p>${j.status==='running'?'<div class="progress-track"><span></span></div>':''}</article>`).join('');}
 function forecastTotals(rows,horizon,metrics=[['Forecast home consumption','load_point'],['Forecast solar production','solar_point']]){
  const horizons=[];for(let hours=24;hours<horizon;hours+=24)horizons.push(hours);horizons.push(horizon);
  const start=Date.parse(rows[0]?.time);
@@ -117,6 +117,30 @@ function forecastTotals(rows,horizon,metrics=[['Forecast home consumption','load
   return sum+row[key]*duration;
  },0);
  return `<div class="chart-summary forecast-totals"><table aria-label="Cumulative forecast energy totals"><thead><tr><th scope="col">Forecast totals</th>${horizons.map(hours=>`<th scope="col">Next ${hours} hours</th>`).join('')}</tr></thead><tbody>${metrics.map(([label,key])=>`<tr><th scope="row">${esc(label.split(' (')[0])}${label.includes(' (')?`<small>${esc(label.split(' (')[1].slice(0,-1))}</small>`:''}</th>${horizons.map(hours=>`<td>${rows.length?fmt(total(key,hours)):'—'} <span class="energy-unit">kWh</span></td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+function batteryReview(){
+ const review=state.battery_outcomes,rows=review?.records||[],metrics=review?.plans?.[socPlan]||{};
+ const labels={schedule_success:'All targets and limits met',delivered:'Window target met',reserve_breached:'Below reserve',minimum_reached:'Minimum charge reached',unexpected_import:'Unexpected import'};
+ const percent=v=>fmt(v*100,1)+'%';
+ const value=(r,k,unit)=>!(k in r)?'Pending':r[k]==null?'Missing':fmt(r[k],2)+unit;
+ const time=t=>new Date(t).toLocaleString('en-AU',{timeZone:config.timezone,day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
+ const rates=Object.entries(metrics).map(([k,m])=>`<tr><th>${labels[k]}</th><td>${m.samples}</td><td>${percent(m.predicted)}</td><td>${percent(m.observed)}</td></tr>`).join('');
+ const history=rows.map(r=>{
+  const p=r.plans[socPlan];
+  return `<tr><th>${time(r.start)}<small>Issued ${time(r.issued)} · horizon ends ${time(r.horizon_end)}</small></th><td>${fmt(p.target_kwh,2)}</td><td>${fmt(p.expected_kwh,2)}</td><td>${value(r,'export_kwh','')}${p.delivered==null?'':p.delivered?' · met':' · short'}</td><td>${value(r,'lowest_soc','%')} / ${fmt(r.reserve_soc,1)}%${r.reserve_breached?' · below':''}</td><td>${value(r,'unexpected_import_kwh','')}</td></tr>`;
+ }).join('');
+ return `<details id="battery-review" ${$('#battery-review')?.open?'open':''}><summary>Recorded export and reserve outcomes · ${rows.length} window${rows.length===1?'':'s'}</summary>
+ <p>Each window uses the last valid forecast issued before it opened. Battery export is estimated from measured power after home use. Reserve and extra imports cover the full forecast. The external controller may have followed a different plan.</p>
+ ${rates?`<div class="forecast-totals"><table><thead><tr><th>${planName(socPlan)} plan</th><th>Windows</th><th>Mean forecast</th><th>Observed rate</th></tr></thead><tbody>${rates}</tbody></table></div>`:''}
+ ${history?`<div class="forecast-totals"><table><thead><tr><th>Export window</th><th>Target (kWh)</th><th>Expected (kWh)</th><th>Observed (kWh)</th><th>Lowest / reserve</th><th>Extra import (kWh)</th></tr></thead><tbody>${history}</tbody></table></div><p>Rates exclude missing and pending readings. Only positive targets count toward delivery.</p>`:'<p>Waiting for a valid forecast just before an export window.</p>'}</details>`;
+}
+function batteryOutcomes(projection){
+ const o=projection?.outcomes;
+ if(!o||!state.forecast.ready)return '';
+ const metrics=[['Plan success',o.schedule_success_probability],['Below reserve',o.reserve_breach_probability],['Minimum charge reached',o.minimum_soc_probability],['Unexpected import',o.unexpected_import_probability],['All exports delivered',o.export_delivery_probability]];
+ const labels=metrics.filter(([,v])=>v!=null).map(([name,v])=>name+' '+fmt(100*v,1)+'%');
+ if(o.expected_soc_at_next_charge!=null)labels.push('Mean charge at next grid window '+fmt(o.expected_soc_at_next_charge,1)+'%');
+ return '<p class="caption" id="battery-outcomes">Simulation estimates · '+labels.join(' · ')+'</p>';
 }
 function batteryForecastTotals(projection,horizon,currentWindow){
  const rows=(projection?.forecast||[]).map(row=>({...row,
@@ -131,15 +155,25 @@ function dashboard(){let f=state.forecast||{},live=state.live||{},rows=f.forecas
  const anchor={soc_actual:f.live?.soc??live.soc};
  const powerRows=rows.length?[...actualRows,...interpolatePower(rows,timeDomain[1])]:rows;
  const batteryRows=socRows.length?[...actualRows.filter(r=>!r.power_only),{time:forecastStart,...anchor,soc_scenario_low:anchor.soc_actual,soc_scenario_high:anchor.soc_actual,soc_point:anchor.soc_actual,peak_window:false,battery_export_kw:0},...socRows.map(r=>({...r,interval_start:Date.parse(r.time),time:new Date(Date.parse(r.time)+r.hours*3600000).toISOString()}))]:socRows;
- $('#dashboard').innerHTML=jobsHTML()+`<div class="metrics"><div class="metric hero" id="achievable-export"><div class="label">Forecast achievable export (next window)</div><div class="value">${fmt(selectedExport)}<span class="unit">kWh</span></div><div class="caption">${esc(planName(socPlan))} – ${esc(socPlan==='middle'?'Typical solar and consumption':scenarioLabel(socPlan))}</div></div><div class="metric" id="peak-surplus"><div class="label">Current excess battery capacity (${esc(planName(socPlan))} scenario)</div><div class="value">${fmt(selectedSurplus)}<span class="unit">kWh</span></div><div class="caption">${f.ready?'Stored energy above home needs and reserve · '+fmt(f.excess_percent?.[metricScenario])+'% of capacity':esc(f.ready?'':f.uncertainty?.status||'Awaiting calibrated models')}</div></div><div class="metric"><div class="label">BATTERY CHARGE</div><div class="value">${fmt(live.soc)}<span class="unit">%</span></div><div class="caption">${fmt((live.soc??0)/100*config.battery_capacity_kwh)} of ${fmt(config.battery_capacity_kwh,2)} kWh</div></div><div class="metric"><div class="label">LIVE HOME CONSUMPTION</div><div class="value">${fmt(live.load_kw,2)}<span class="unit">kW</span></div></div><div class="metric"><div class="label">LIVE SOLAR PRODUCTION</div><div class="value">${fmt(live.solar_kw,2)}<span class="unit">kW</span></div></div></div><article class="panel"><div class="chart-head"><div><div class="eyebrow">THE NEXT ${f.horizon_hours||config.horizon_hours} HOURS</div><h2>Consumption, solar and temperature forecast</h2></div><span class="badge">Forecast · P10–P90 range</span></div>${legend([['Home consumption',colors.load],['Solar production',colors.solar],['Temperature (°C)',colors.temperature]])}${chart(powerRows,[{key:'load_actual',color:colors.load},{key:'solar_actual',color:colors.solar},{key:'load_provisional',color:colors.load},{key:'solar_provisional',color:colors.solar},{key:'temperature_actual',color:colors.temperature,axis:'right',unit:'°C',dash:'5 4'},{key:'load_point',color:colors.load,band:['load_low','load_high']},{key:'solar_point',color:colors.solar,band:['solar_low','solar_high']},{key:'temperature_c',color:colors.temperature,axis:'right',unit:'°C',dash:'5 4'}],{id:'forecast-power',timeDomain,forecastStart,hover:'forecast',yUnit:'kW'})}${forecastTotals(rows,f.horizon_hours||config.horizon_hours)}</article><div class="forecast-stack"><article class="panel"><div class="chart-head"><div><div class="eyebrow">BATTERY PROJECTION</div><h2>Battery charge forecast</h2></div><label class="plan-select">Scenario<select id="soc-export-plan">${['none','low','middle','high'].map(v=>`<option value="${v}" ${socPlan===v?'selected':''}>${esc(planName(v))}</option>`).join('')}</select></label></div>
-${legend([[socLineLabel(),colors.soc],[hasScenarioRange()?'Scenario range':'Scenario range unavailable','#d9e5ca'],['Grid charging window','#a9cce3'],['Export window','#f1ddb9'],['Planned export','#c28b3c']])}
+ $('#dashboard').innerHTML=jobsHTML()+`<div class="metrics"><div class="metric hero" id="achievable-export"><div class="label">Forecast achievable export (next window)</div><div class="value">${fmt(selectedExport)}<span class="unit">kWh</span></div><div class="caption">${esc(planName(socPlan))} – ${esc(f.ready?scenarioLabel(socPlan):'Awaiting forecast')}</div></div><div class="metric" id="peak-surplus"><div class="label">Current excess battery capacity (${esc(planName(socPlan))} scenario)</div><div class="value">${fmt(selectedSurplus)}<span class="unit">kWh</span></div><div class="caption">${f.ready?'Stored energy above home needs and reserve · '+fmt(f.excess_percent?.[metricScenario])+'% of capacity':esc(f.ready?'':f.uncertainty?.status||'Awaiting calibrated models')}</div></div><div class="metric"><div class="label">BATTERY CHARGE</div><div class="value">${fmt(live.soc)}<span class="unit">%</span></div><div class="caption">${fmt((live.soc??0)/100*config.battery_capacity_kwh)} of ${fmt(config.battery_capacity_kwh,2)} kWh</div></div><div class="metric"><div class="label">LIVE HOME CONSUMPTION</div><div class="value">${fmt(live.load_kw,2)}<span class="unit">kW</span></div></div><div class="metric"><div class="label">LIVE SOLAR PRODUCTION</div><div class="value">${fmt(live.solar_kw,2)}<span class="unit">kW</span></div></div></div><article class="panel"><div class="chart-head"><div><div class="eyebrow">THE NEXT ${f.horizon_hours||config.horizon_hours} HOURS</div><h2>Consumption, solar and temperature forecast</h2></div><span class="badge">Forecast · P10–P90 range</span></div>${legend([['Home consumption',colors.load],['Solar production',colors.solar],['Temperature (°C)',colors.temperature]])}${chart(powerRows,[{key:'load_actual',color:colors.load},{key:'solar_actual',color:colors.solar},{key:'load_provisional',color:colors.load},{key:'solar_provisional',color:colors.solar},{key:'temperature_actual',color:colors.temperature,axis:'right',unit:'°C',dash:'5 4'},{key:'load_point',color:colors.load,band:['load_low','load_high']},{key:'solar_point',color:colors.solar,band:['solar_low','solar_high']},{key:'temperature_c',color:colors.temperature,axis:'right',unit:'°C',dash:'5 4'}],{id:'forecast-power',timeDomain,forecastStart,hover:'forecast',yUnit:'kW'})}${forecastTotals(rows,f.horizon_hours||config.horizon_hours)}</article><div class="forecast-stack"><article class="panel"><div class="chart-head"><div><div class="eyebrow">BATTERY PROJECTION</div><h2>Battery charge forecast</h2></div><label class="plan-select">Scenario<select id="soc-export-plan">${['none','low','middle','high'].map(v=>`<option value="${v}" ${socPlan===v?'selected':''}>${esc(planName(v))}</option>`).join('')}</select></label></div>
+${legend([[socLineLabel(),colors.soc],[hasScenarioRange()?'P10–P90 charge':'P10–P90 charge unavailable','#d9e5ca'],['Grid charging window','#a9cce3'],['Export window','#f1ddb9'],['Planned export','#c28b3c']])}
 ${chart(batteryRows,[{key:'soc_actual',color:colors.soc},{key:socLineKey(),color:colors.soc}],{max:100,percent:true,band:hasScenarioRange()?['soc_scenario_low','soc_scenario_high']:null,exportPeriods:true,threshold:config.minimum_soc,reserve:config.reserve_kwh>0?Math.min(100,config.minimum_soc+100*config.reserve_kwh/config.battery_capacity_kwh):null,id:'forecast-soc',timeDomain,forecastStart,hover:'forecast'})}
+${batteryOutcomes(projection)}
 ${batteryForecastTotals(projection,f.horizon_hours||config.horizon_hours,peak)}
+${batteryReview()}
 </article></div>${(f.warnings||[]).map(w=>`<div class="info warning">${esc(w)}</div>`).join('')}`;}
 function solarTargets(){return config.solar_mode==='combined'?[{id:'__combined',name:'Combined production',entity:config.solar_ct_entity}]:config.banks;}
 function modelName(id){if(id==='solar-__combined')return 'Solar · Combined production';if(id==='load')return 'Home consumption';if(id==='battery')return 'Battery efficiency';return 'Solar · '+(config.banks.find(b=>'solar-'+b.id===id)?.name||id);}
 function selectedModelId(){return ($('#dataset-model').value||'load').replace(':','-');}
-function modelDetails(m){if(!m)return '';return [m.fitting_recipe?`Fitting history: ${m.fitting_recipe.recent_only?'recent monitor':'older and recent monitors'} · quiet targets ${m.fitting_recipe.exclude_quiet?'excluded from fitting':'included in fitting'}`:'',m.derivation_recipe?`Solar fitting: ${esc(m.derivation_recipe.replaceAll('_',' '))} · ${m.measured_training_rows??'—'} measured / ${m.derived_training_rows??'—'} derived targets`:'',m.inferred_capacity_kw!=null?`Effective panel capacity: ${fmt(m.inferred_capacity_kw,2)} kW`:'',m.charge_efficiency!=null?`Charge ${fmt(m.charge_efficiency*100)}% · discharge ${fmt(m.discharge_efficiency*100)}%`:''].filter(Boolean).map(t=>`<div class="info">${t}</div>`).join('');}
+function batteryDetails(m){
+ if(m.standby_kw==null)return [];
+ const details=[`${m.charge_sessions} charge and ${m.discharge_sessions} discharge sessions · estimated standby loss ${fmt(m.standby_kw*1000,1)} W`];
+ for(const [hours,w] of Object.entries(m.cumulative_validation)){
+  details.push(w.samples?`${hours}h · ${w.samples} rolling windows · SoC MAE ${fmt(w.mae_soc_pp,2)} pp · bias ${fmt(w.bias_soc_pp,2)} pp`:`${hours}h · No complete validation windows`);
+ }
+ return [...details,...m.calibration_warnings.map(esc)];
+}
+function modelDetails(m){if(!m)return '';return [m.fitting_recipe?`Fitting history: ${m.fitting_recipe.recent_only?'recent monitor':'older and recent monitors'} · quiet targets ${m.fitting_recipe.exclude_quiet?'excluded from fitting':'included in fitting'}`:'',m.derivation_recipe?`Solar fitting: ${esc(m.derivation_recipe.replaceAll('_',' '))} · ${m.measured_training_rows??'—'} measured / ${m.derived_training_rows??'—'} derived targets`:'',m.inferred_capacity_kw!=null?`Effective panel capacity: ${fmt(m.inferred_capacity_kw,2)} kW`:'',m.charge_efficiency!=null?`Charge ${fmt(m.charge_efficiency*100)}% · discharge ${fmt(m.discharge_efficiency*100)}%`:'',...batteryDetails(m)].filter(Boolean).map(t=>`<div class="info">${t}</div>`).join('');}
 function quantileValidationRows(model,baseline){
  const v=model.load_validation||model.forecast_validation,q=v?.quantile;
  const bv=baseline?.load_validation||baseline?.forecast_validation,b=bv?.quantile;
@@ -174,10 +208,10 @@ let historyEdited=false,startEdited=false;
 function savedAutomaticTraining(id){
  return id==='battery'?config.battery_auto_train_enabled:config.forecast_auto_training?.[id];
 }
+const localTime=value=>new Date(value).toLocaleString("en-AU",{timeZone:config.timezone});
 function showTrainingStatus(selector,info){
  const notes=[];
  if(info){
-  const localTime=value=>new Date(value).toLocaleString('en-AU',{timeZone:config.timezone});
   if(info.message&&info.status!=='complete')notes.push(info.message);
   if(info.last_run)notes.push('Last trained '+localTime(info.last_run)+'.');
   if(info.next_run)notes.push('Next run '+localTime(info.next_run)+'.');
@@ -281,7 +315,28 @@ function renderAutoTraining(){
  showTrainingStatus('#battery-auto-status',batterySelected&&showSchedule&&saved?state.battery_auto_training:null);
  showTrainingStatus('#forecast-auto-status',forecastSchedule&&saved?state.forecast_auto_training?.[id]:null);
 }
+$('#train-all').onclick=async function(){
+ this.disabled=true;
+ try{
+  await api('/train-all',{method:'POST'});
+  await refreshState();
+ }catch(err){toast(err.message);this.disabled=false;}
+};
+function renderAllTraining(){
+ const job=(state.jobs||[]).findLast(j=>j.model_results);
+ const running=job?.status==='running';
+ $('#train-all').disabled=Boolean(state.busy);
+ $('#train-all').textContent=running?'Calibrating…':'Calibrate and activate all';
+ const panel=$('#train-all-results');
+ if(!job){panel.innerHTML='';return;}
+ const rows=Object.entries(job.model_results);
+ const count=rows.filter(([,status])=>status==='Activated').length;
+ const message=running||job.status==='failed'?job.message:`${count} of ${rows.length} models activated · ${localTime(job.finished_at)}`;
+ panel.innerHTML=`<div class="info ${!running&&count<rows.length?'warning':''}"><strong>${esc(message)}</strong>${running?'<div class="progress-track"><span></span></div>':''}
+ ${rows.map(([id,status])=>`<div>${esc(modelName(id))} · ${esc(status)}</div>`).join('')}</div>`;
+}
 function datasets(){
+ renderAllTraining();
  renderAutoTraining();
  const id=selectedModelId(),d=(state.datasets||[]).find(x=>x.id===id),existing=(state.models||[]).find(x=>x.dataset_id===id),candidate=(state.candidates||[]).find(x=>x.dataset_id===id);
  const disabled=state.busy?'disabled':'',autoMode=savedAutomaticTraining(id);
@@ -294,10 +349,14 @@ function datasets(){
  html+=`</article><article class="panel"><div class="eyebrow">${autoMode?'3. TRAINING RESULTS':'3. REVIEW AND CHOOSE'}</div><h2>${autoMode&&!candidate?id==='battery'?'Battery calibration':'Active model':'Active model and candidate'}</h2><p>${existing?'Active model trained '+esc(new Date(existing.trained_at).toLocaleString('en-AU'))+'.':autoMode?'No active model yet.':'No active model yet. Activate your first candidate to start forecasting.'}</p>${modelDetails(existing)}`;
  if(candidate){
   const baseline=candidate.comparison,pairedCandidate=baseline?.candidate_metrics?{...candidate,metrics:baseline.candidate_metrics,forecast_validation:candidate.kind==='solar'?baseline.candidate_validation:candidate.forecast_validation,load_validation:candidate.kind==='load'?baseline.candidate_validation:candidate.load_validation}:candidate,rows=[['MAE ('+(candidate.metric_unit||'kW')+')',baseline?.metrics?.mae,pairedCandidate.metrics?.mae],['RMSE',baseline?.metrics?.rmse,pairedCandidate.metrics?.rmse],['R²',baseline?.metrics?.r2,pairedCandidate.metrics?.r2]];
+  for(const [h,w] of Object.entries(candidate.cumulative_validation||{})){
+   const active=baseline?.cumulative_validation?.[h];
+   if(w.samples)rows.push([h+'h energy MAE (kWh)',active?.mae_kwh,w.mae_kwh],[h+'h bias (kWh)',active?.bias_kwh,w.bias_kwh]);
+  }
   rows.push(...solarValidationRows(pairedCandidate,baseline));
   if(candidate.load_validation){for(const h of [24,48,72]){rows.push([h+'h energy MAE (kWh)',baseline?.load_validation?.horizons?.[h]?.energy_mae_kwh,pairedCandidate.load_validation.horizons?.[h]?.energy_mae_kwh],[h+'h bias (kWh)',baseline?.load_validation?.horizons?.[h]?.energy_bias_kwh,pairedCandidate.load_validation.horizons?.[h]?.energy_bias_kwh],[h+'h underprediction (kWh)',baseline?.load_validation?.horizons?.[h]?.underprediction_kwh,pairedCandidate.load_validation.horizons?.[h]?.underprediction_kwh]);}rows.push(['Overnight energy MAE (kWh)',baseline?.load_validation?.overnight?.energy_mae_kwh,pairedCandidate.load_validation.overnight?.energy_mae_kwh],['Hourly bias (kW)',baseline?.metrics?.bias,pairedCandidate.metrics?.bias]);}
   rows.push(...quantileValidationRows(pairedCandidate,baseline));
-  html+=`<p>Candidate calibrated ${esc(new Date(candidate.trained_at).toLocaleString('en-AU'))}. Validation: ${esc(new Date(candidate.validation_start).toLocaleDateString('en-AU',{timeZone:config.timezone}))}–${esc(new Date(Date.parse(candidate.validation_end)-1).toLocaleDateString('en-AU',{timeZone:config.timezone}))}.</p><p>${baseline?'The table compares identical issues after both models’ fitting cutoffs. Full candidate validation is reported separately below. Lower MAE and RMSE are better; higher R² is better.':'No compatible paired comparison is available.'}</p><div class="comparison-wrap"><table class="comparison"><thead><tr><th>Validation measure</th><th>Active</th><th>Candidate</th></tr></thead><tbody>${rows.map(([label,a,b])=>`<tr><td>${esc(label)}</td><td>${fmt(a,3)}</td><td>${fmt(b,3)}</td></tr>`).join('')}</tbody></table></div>`;
+  html+=`<p>Candidate calibrated ${esc(new Date(candidate.trained_at).toLocaleString('en-AU'))}. Validation: ${esc(new Date(candidate.validation_start).toLocaleDateString('en-AU',{timeZone:config.timezone}))}–${esc(new Date(Date.parse(candidate.validation_end)-1).toLocaleDateString('en-AU',{timeZone:config.timezone}))}.</p><p>${baseline?candidate.kind==='battery'?'Both models use the same five-minute validation intervals. Bias is predicted minus measured stored energy.':'The table compares identical issues after both models’ fitting cutoffs. Full candidate validation is reported separately below. Lower MAE and RMSE are better; higher R² is better.':'No compatible paired comparison is available.'}</p><div class="comparison-wrap"><table class="comparison"><thead><tr><th>Validation measure</th><th>Active</th><th>Candidate</th></tr></thead><tbody>${rows.map(([label,a,b])=>`<tr><td>${esc(label)}</td><td>${fmt(a,3)}</td><td>${fmt(b,3)}</td></tr>`).join('')}</tbody></table></div>`;
   const baselineTimes=new Map((baseline?.chart||[]).map(p=>[p.time,p.predicted]));const points=(baseline?.candidate_chart||candidate.chart).map(p=>({...p,baseline:baselineTimes.get(p.time)}));
   html+=(candidate.comparison_note?`<div class="info">${esc(candidate.comparison_note)}</div>`:'')+solarValidationNote(candidate)+loadValidationNote(candidate)+quantileValidationDetails(candidate);
   html+=legend([['Actual',colors.actual],['Candidate',colors.predicted],...(baseline?[['Active','#657d96']]:[])])+chart(points,[{key:'actual',color:colors.actual},{key:'predicted',color:colors.predicted},...(baseline?[{key:'baseline',color:'#657d96'}]:[])])+modelDetails(candidate)+`<p>${candidate.kind==='solar'?'Validation covers '+(candidate.forecast_validation?.unique_target_hours??'—')+' distinct target hours; forecast windows overlap.':candidate.validation_rows.toLocaleString()+' validation samples.'} Use the candidate to replace your active model, or delete it to keep the active model.</p><div class="model-actions"><button class="primary model-promote" data-id="${esc(id)}" ${disabled}>Use candidate</button><button class="secondary model-delete" data-id="${esc(id)}" ${disabled}>Delete candidate</button></div>`;

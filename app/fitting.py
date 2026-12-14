@@ -5,11 +5,12 @@ from .load_splits import training_mask
 
 
 def development_cases(frame,start,end,settings,kind,bank=None,progress=lambda s:None,cached_only=False):
+    if kind=='solar':
+        from .solar_fitting import solar_periods
+        return solar_periods(frame,start,end,settings,bank,progress,cached_only)
     from .study import cases,origins
     in_split=training_mask(frame.index,start,end)
     valid=(frame.validation_eligible&frame.target.notna())&in_split
-    if kind=='solar':
-        valid |= frame.full_dark.astype(bool)&frame.derived_method.eq('dark_zero')&in_split
 
     def bounds(basis):
         covered=valid&frame.weather_available if basis=='historical' else valid
@@ -33,16 +34,14 @@ def development_cases(frame,start,end,settings,kind,bank=None,progress=lambda s:
         if basis=='issued' and len({c['origin'].date() for c in cc})<3:
             raise ValueError('Too few archived issues for stopping.')
         if not cc:raise ValueError('No complete stopping forecasts. Prepare a longer training period.')
-        return {'start':left,'end':finish,'cases':cc,'weather_basis':'ERA5 reanalysis' if kind=='solar' else basis}
+        return {'start':left,'end':finish,'cases':cc,'weather_basis':basis}
 
-    recent=None
-    if kind=='load':
-        basis='issued'
-        possible,finish,targets,left=bounds(basis)
-        try:recent=period(left,finish,basis,possible)
-        except ValueError:
-            progress('Using prepared historical weather for stopping: too few archived issues are available')
-    if recent is None:
+    basis='issued'
+    possible,finish,targets,left=bounds(basis)
+    try:
+        recent=period(left,finish,basis,possible)
+    except ValueError:
+        progress('Using prepared historical weather for stopping: too few archived issues are available')
         basis='historical'
         possible,finish,targets,left=bounds(basis)
         recent=period(left,finish,basis,possible)
@@ -90,7 +89,7 @@ class EnergyValidation:
         energy=np.bincount(self.groups,weights=prediction[self.rows]*self.weights,minlength=len(self.days))
         errors=np.abs(energy-self.actual_energy)/self.days
         labels=np.unique(self.labels)
-        priority={'24':3,'daily':1,'48':1,'72':1,'overnight':1}
+        priority={'24':3,'daily':1,'48':1,'72':1,'overnight':3}
         energy_mae=float(np.average([errors[self.labels==label].mean() for label in labels],weights=[priority[label] for label in labels]))
         hourly_mae=float(np.mean(abs(prediction-self.y)))
         # Energy errors are in kWh per day; the smaller hourly term protects shape.

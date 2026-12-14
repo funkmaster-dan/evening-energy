@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.0
+
+- Plan export across all tariff windows using the same simulated consumption and solar paths. Each plan accounts for battery reserve and grid import limits.
+- Compare predicted export delivery and reserve risks with recorded outcomes for up to 30 windows. Tracking begins with new forecasts after the upgrade.
+- Estimate battery efficiency and standby loss from charging and discharging sessions. Review energy errors over 6, 12 and 24 hours.
+- Use recent consumption trends and temperature history for demand forecasts. Tune solar forecasts against archived weather forecasts for each forecast horizon.
+- Choose **Calibrate and activate all** on the Models page to retrain and activate models in one run. Models with pending candidates are skipped.
+
 ## v1.5.0
 
 - Fit consumption and solar models with Open-Meteo ERA5 reanalysis. Solar also uses ERA5 for model selection and calibration. Final validation uses archived issued forecasts.

@@ -27,7 +27,7 @@ def window_day(t,w):
 IMPORT_TOLERANCE_KWH=.01
 RESERVE_TOLERANCE_SOC=.001
 DELIVERY_TOLERANCE_KWH=.001
-POLICY='half-day-energy-multiple-windows-v2'
+POLICY='monte-carlo-battery-v3'
 
 
 def export_mask(settings,rows,cutoff=None):
@@ -58,7 +58,7 @@ def acceptable(settings,rows,candidate,outside):
 
 
 def simulate_paths(settings,rows,net,initial_soc,eta_c,eta_d,used_allowance=None,
-                   export_kwh=0.,export_cutoff=None,record_flows=False,export_schedule=None):
+                   export_kwh=0.,export_cutoff=None,record_flows=False,export_schedule=None,standby_kw=0.):
     """Advance one or many paths; optionally retain detailed display flows."""
     net=np.asarray(net,float);n,steps=net.shape
     capacity=settings.battery_capacity_kwh;minimum=capacity*settings.minimum_soc/100
@@ -68,11 +68,12 @@ def simulate_paths(settings,rows,net,initial_soc,eta_c,eta_d,used_allowance=None
     scheduled_starts={period[0] for period in export_periods(settings,rows)} if export_schedule is not None else set()
     remaining=np.broadcast_to(np.asarray(export_kwh,float),(n,)).copy();delivered=np.zeros(n)
     usage={k:np.full(n,v,float) for k,v in (used_allowance or {}).items()}
-    soc=np.empty((n,steps));outside=np.zeros((n,steps))
-    flows={key:np.empty((n,steps)) for key in ('grid_import_kw','battery_export_kw','power_limited_import_kw','energy_shortfall_import_kw','charge_kw','discharge_kw','household_import_kw','grid_charge_kw','requested_discharge_kw','battery_discharge_kw')} if record_flows else None
+    soc=np.empty((n,steps),order='F');outside=np.empty_like(soc)
+    flows={key:np.empty_like(soc) for key in ('grid_import_kw','battery_export_kw','power_limited_import_kw','energy_shortfall_import_kw','charge_kw','discharge_kw','household_import_kw','grid_charge_kw','requested_discharge_kw','battery_discharge_kw')} if record_flows else None
     if record_flows:flows['outside_window_import_kw']=outside
     for i,row in enumerate(rows):
         t=pd.Timestamp(row['time']).tz_convert(settings.timezone);dt=row['hours']
+        energy=np.maximum(0,energy-standby_kw*dt)
         if i in scheduled_starts:
             remaining=np.broadcast_to(np.asarray(export_schedule.get(i,0.),float),(n,)).copy()
         window=next(((j,w) for j,w in enumerate(settings.charging_windows) if inside(t,w.start,w.end)),None)
@@ -112,48 +113,59 @@ def simulate_paths(settings,rows,net,initial_soc,eta_c,eta_d,used_allowance=None
     return (*result,flows) if record_flows else result
 
 
-def allowances(settings,rows,net,soc,eta_c,eta_d,usage,cutoff,include_stored=True):
+def path_limits(n,maximum,feasible):
+    """Search each path to the 0.01 kWh precision used for allowances."""
+    lower=np.zeros(n,dtype=int)
+    upper=np.full(n,int(np.floor(maximum*100+1e-8)))
+    while np.any(lower<upper):
+        cents=(lower+upper+1)//2
+        ok=feasible(cents/100)
+        lower=np.where(ok,cents,lower)
+        upper=np.where(ok,upper,np.maximum(lower,cents-1))
+    return lower/100
+
+
+def allowances(settings,rows,net,soc,eta_c,eta_d,usage,cutoff,include_stored=True,standby_kw=0.):
     """Shared counterfactual searches for stored excess and achievable export."""
     reserve_soc=min(100,settings.minimum_soc+100*settings.reserve_kwh/settings.battery_capacity_kwh)
     n=len(net)
-    def valid(candidate,outside):
+    def can_remove(amount):
+        candidate,outside,_=simulate_paths(settings,rows,net,soc-100*amount/settings.battery_capacity_kwh,eta_c,eta_d,usage,standby_kw=standby_kw)
         return acceptable(settings,rows,candidate,outside)
-    stored=np.zeros(n)
-    if include_stored:
-        lower=np.zeros(n);upper=np.full(n,max(0,(soc-reserve_soc)*settings.battery_capacity_kwh/100))
-        for _ in range(22):
-            amount=(lower+upper)/2
-            candidate,outside,_=simulate_paths(settings,rows,net,soc-100*amount/settings.battery_capacity_kwh,eta_c,eta_d,usage)
-            ok=valid(candidate,outside);lower=np.where(ok,amount,lower);upper=np.where(ok,upper,amount)
-        stored=np.maximum(0,np.floor(lower*100)/100)
-    # Integrated requested power, not one stored capacity: replenishment can occur.
+
+    def can_export(amount):
+        candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,amount,cutoff,standby_kw=standby_kw)
+        return acceptable(settings,rows,candidate,outside)&(delivered>=amount-DELIVERY_TOLERANCE_KWH)
+
+    maximum=max(0,(soc-reserve_soc)*settings.battery_capacity_kwh/100)
+    stored=path_limits(n,maximum,can_remove) if include_stored else np.zeros(n)
+    if cutoff is None:return stored,np.zeros(n)
     maximum=sum(r['hours']*export_rate(pd.Timestamp(r['time']).tz_convert(settings.timezone),settings) for r,on in zip(rows,export_mask(settings,rows,cutoff)) if on)
-    lower=np.zeros(n);upper=np.full(n,maximum)
-    if cutoff is not None:
-        candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,upper,cutoff)
-        upper_ok=valid(candidate,outside)&(delivered>=upper-DELIVERY_TOLERANCE_KWH)
-        lower=np.where(upper_ok,upper,lower)
-        for _ in range(22):
-            amount=(lower+upper)/2
-            candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,amount,cutoff)
-            ok=valid(candidate,outside)&(delivered>=amount-DELIVERY_TOLERANCE_KWH)
-            lower=np.where(ok,amount,lower);upper=np.where(ok,upper,amount)
-    return stored,np.maximum(0,np.floor(lower*100)/100)
+    return stored,path_limits(n,maximum,can_export)
 
 
-def plan_exports(settings,rows,net,soc,eta_c,eta_d,usage):
-    """Allocate each window in time order, protecting the full forecast horizon."""
-    n=len(net);schedule={}
+def confident_amount(amounts,confidence):
+    """Largest sampled allowance supported by at least confidence of paths."""
+    required=int(np.ceil(len(amounts)*confidence))
+    return float(np.partition(amounts,-required)[-required])
+
+
+def plan_exports(settings,rows,net,soc,eta_c,eta_d,usage,confidence,standby_kw=0.):
+    """Lock in one common target per window before sizing the next window."""
+    schedules={key:{} for key in confidence}
     for period in export_periods(settings,rows):
         start=period[0]
         maximum=sum(rows[i]['hours']*export_rate(pd.Timestamp(rows[i]['time']).tz_convert(settings.timezone),settings) for i in period)
-        lower=np.zeros(n);upper=np.full(n,maximum)
-        committed=sum(schedule.values(),np.zeros(n))
-        for _ in range(22):
-            amount=(lower+upper)/2
-            candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
-                                                      export_schedule={**schedule,start:amount})
-            ok=acceptable(settings,rows,candidate,outside)&(delivered>=committed+amount-DELIVERY_TOLERANCE_KWH)
-            lower=np.where(ok,amount,lower);upper=np.where(ok,upper,amount)
-        schedule[start]=np.maximum(0,np.floor(lower*100)/100)
-    return schedule
+        # Plans with identical commitments can share the same path searches.
+        limits={}
+        for key,schedule in schedules.items():
+            prefix=tuple(schedule.values())
+            if prefix not in limits:
+                committed=sum(prefix)
+                def feasible(amount):
+                    candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
+                        export_schedule={**schedule,start:amount},standby_kw=standby_kw)
+                    return acceptable(settings,rows,candidate,outside)&(delivered>=committed+amount-DELIVERY_TOLERANCE_KWH)
+                limits[prefix]=path_limits(len(net),maximum,feasible)
+            schedule[start]=confident_amount(limits[prefix],confidence[key])
+    return schedules

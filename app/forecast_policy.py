@@ -15,12 +15,18 @@ def archived_run(origin):
     return (pd.Timestamp(origin).tz_convert('UTC')-pd.Timedelta(hours=PUBLICATION_HOURS)).floor('6h')
 
 def lead_groups(leads):
-    return np.minimum(np.nan_to_num(np.asarray(leads,float),nan=0).astype(int)//24,2)
+    return np.clip(np.nan_to_num(np.asarray(leads,float),nan=0).astype(int)//24,0,2)
 
 def model_columns(model,default):
     names=getattr(model,'feature_name_',None)
     if names is None and hasattr(model,'feature_name'):names=model.feature_name()
     return list(names if names is not None else default)
+
+def calibrated_point(point,leads,calibration):
+    if not calibration:return point
+    pooled=calibration.get('pooled',{})
+    offsets=[calibration.get(str(g),pooled).get('point',0.) for g in range(3)]
+    return np.maximum(0,point+np.asarray(offsets)[lead_groups(leads)])
 
 def ordered(raw,leads=None,calibration=None,dark=None):
     values=np.column_stack([np.asarray(raw[k],float) for k in ('low','middle','high')])
@@ -63,11 +69,15 @@ def fit_calibration(records,grouped=False,solar=False):
     if len(pooled_rows)<minimum or len(days)<3:return {}
     def offsets(selected):
         n=len(selected);shrink=n/(n+(24 if solar else 100))
-        return {k:float(np.quantile([r['actual']-r[k] for r in selected],a)*shrink) for k,a in zip(('low','middle','high'),(.1,.5,.9))}
+        result={k:float(np.quantile([r['actual']-r[k] for r in selected],a)*shrink) for k,a in zip(('low','middle','high'),(.1,.5,.9))}
+        if solar:
+            result['point']=float(np.mean([r['actual']-r['point'] for r in selected])*shrink)
+        return result
     pooled=offsets(pooled_rows);result={'pooled':pooled}
     if grouped:
+        groups=lead_groups([r['lead'] for r in rows])
         for g in range(3):
-            part=[r for r in rows if min(int(r['lead'])//24,2)==g]
+            part=[r for r,group in zip(rows,groups) if group==g]
             if solar:part=distinct(part)
             if len(part)>=(24 if solar else 180):
                 local=offsets(part);w=len(part)/(len(part)+(48 if solar else 300))

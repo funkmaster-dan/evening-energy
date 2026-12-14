@@ -4,7 +4,7 @@ QKEYS=('low','middle','high')
 
 def solar_predict(artifact,x,records=(),origin=None):
     """Shared inference for legacy quantile maps and issued-weather artifacts."""
-    from .forecast_policy import ordered,model_columns,recent_correction
+    from .forecast_policy import ordered,calibrated_point,model_columns,recent_correction
     from .datasets import LEGACY_SOLAR_FEATURES
     current=artifact.get('models',artifact);modern='models' in artifact
     raw={key:current[key].predict(x.reindex(columns=model_columns(current[key],LEGACY_SOLAR_FEATURES))) for key in QKEYS}
@@ -15,6 +15,7 @@ def solar_predict(artifact,x,records=(),origin=None):
     q=ordered(raw,x.get('lead_hours'),artifact.get('calibration') if modern else None,dark)
     point_model=artifact.get('mean_model') if modern and artifact.get('point_method',{}).get('head')=='mean' else None
     q['point']=np.maximum(0,point_model.predict(x.reindex(columns=model_columns(point_model,LEGACY_SOLAR_FEATURES)))) if point_model is not None else ordered(raw,dark=dark)['middle']
+    if modern:q['point']=calibrated_point(q['point'],x.get('lead_hours',0),artifact.get('calibration'))
     q['base_point']=q['point'].copy()
     if modern and origin is not None:q['point']*=recent_correction(records,origin,x.lead_hours,artifact.get('correction'),True)
     q['point'][dark]=0; q['base_point'][dark]=0

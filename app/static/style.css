@@ -141,3 +141,9 @@ footer{padding-top:12px;margin-top:14px}
  #banks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
  #banks .bank-row{min-width:0;margin:0 0 8px}
 }
+
+.calibrate-all{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.calibrate-all>div{flex:1 1 360px}
+.calibrate-all h2{margin:0 0 4px}
+.calibrate-all p{margin:0}
+#train-all-results .info{margin:14px 0 0;overflow-wrap:anywhere}

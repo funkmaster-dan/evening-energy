@@ -8,16 +8,16 @@ from .forecast_policy import record_issue,settled_records,recent_correction,SETT
 from .load_training import LoadPredictor
 from .quality import QUALITY_POLICY, active_policy, LOAD_PIPELINE, quality_frame, target_bounds, load_context_metadata, attach_load_context
 from .uncertainty import energy_scenarios
-from .battery import (inside, export_active, export_rate, window_day, simulate_paths, allowances, acceptable, export_periods, plan_exports,
+from .battery import (inside, export_active, export_rate, window_day, simulate_paths, allowances, acceptable, export_periods, plan_exports, confident_amount,
                       POLICY, IMPORT_TOLERANCE_KWH, RESERVE_TOLERANCE_SOC, DELIVERY_TOLERANCE_KWH)
 
 SOC_MAX_AGE = pd.Timedelta(minutes=15)
 
-def simulate(settings, rows, initial_soc, eta_c, eta_d, export_kwh=0, export_cutoff=None, used_allowance=None, export_schedule=None):
+def simulate(settings, rows, initial_soc, eta_c, eta_d, export_kwh=0, export_cutoff=None, used_allowance=None, export_schedule=None, standby_kw=0.):
     """Format a single path from the shared battery engine for existing callers."""
     net=np.asarray([r['net_demand_kw'] for r in rows],float).reshape(1,-1)
     soc,outside,delivered,flows=simulate_paths(settings,rows,net,initial_soc,eta_c,eta_d,used_allowance,
-                                             export_kwh,export_cutoff,record_flows=True,export_schedule=export_schedule)
+                                             export_kwh,export_cutoff,record_flows=True,export_schedule=export_schedule,standby_kw=standby_kw)
     rounded={'grid_import_kw','battery_export_kw','charge_kw','discharge_kw'}
     result=[]
     for i,row in enumerate(rows):
@@ -68,9 +68,9 @@ def allowance_used(settings, now):
         return active
 
 SCENARIOS={
-    'low':{'name':'Conservative','solar_percentile':10,'load_percentile':90,'energy_basis':'12-hour','solar_key':'low','load_key':'high'},
-    'middle':{'name':'Middle','solar_percentile':50,'load_percentile':50,'energy_basis':'12-hour','solar_key':'middle','load_key':'middle'},
-    'high':{'name':'Optimistic','solar_percentile':90,'load_percentile':10,'energy_basis':'12-hour','solar_key':'high','load_key':'low'},
+    'low':{'name':'Conservative','confidence':.9},
+    'middle':{'name':'Middle','confidence':.5},
+    'high':{'name':'Optimistic','confidence':.1},
 }
 
 
@@ -83,56 +83,87 @@ def forecast_end(settings,now):
     return safety_end(settings,now)
 
 
-def project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods):
-    """One hourly battery trajectory per 12-hour energy risk profile."""
-    initial=soc if soc is not None else settings.minimum_soc;keys=tuple(SCENARIOS)
-    positions={'low':0,'middle':1,'high':2};scenario_rows={}
-    for key,scenario in SCENARIOS.items():
-        load=periods['load'][positions[scenario['load_key']]];solar=periods['solar'][positions[scenario['solar_key']]]
-        scenario_rows[key]=[{**r,'load_scenario_kw':float(load[i]),'solar_scenario_kw':float(solar[i]),'net_demand_kw':float(load[i]-solar[i])} for i,r in enumerate(rows)]
-    scenario_net=np.asarray([[r['net_demand_kw'] for r in scenario_rows[k]] for k in keys])
-    available={k:0. for k in keys};values=dict(available)
+def project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods,standby_kw=0.):
+    """Evaluate each fixed export schedule on the same complete sampled paths."""
+    initial=soc if soc is not None else settings.minimum_soc
+    net=np.asfortranarray(periods['load']-periods['solar'])
+    load=periods['load'].mean(axis=0)
+    solar=periods['solar'].mean(axis=0)
+    hours=np.array([r['hours'] for r in rows])
+    charging=[any(inside(pd.Timestamp(r['time']).tz_convert(settings.timezone),w.start,w.end)
+                  for w in settings.charging_windows) for r in rows]
+    next_charge=next((i for i,on in enumerate(charging) if on and (not i or not charging[i-1])),None)
     periods_export=export_periods(settings,rows)
     peak=periods_export[0] if periods_export else [];cutoff=None
     if peak:
         last=peak[-1]
         cutoff=pd.Timestamp(rows[last]['time'])+pd.Timedelta(hours=rows[last]['hours'])
-    schedule={}
-    if trusted:
-        stored,_=allowances(settings,rows,scenario_net,initial,eta_c,eta_d,usage,None)
-        schedule=plan_exports(settings,rows,scenario_net,initial,eta_c,eta_d,usage)
-        available=dict(zip(keys,stored.tolist()))
-        if peak:values=dict(zip(keys,schedule[peak[0]].tolist()))
-    baseline_states,baseline_imports,_=simulate_paths(settings,rows,scenario_net,initial,eta_c,eta_d,usage)
-    baseline_safe=acceptable(settings,rows,baseline_states,baseline_imports)
-    imports=sum(float(baseline_imports[1,i])*r['hours'] for i,r in enumerate(rows));projections={}
-    for plan in ('none',*keys):
-        key='middle' if plan=='none' else plan;amount=0. if plan=='none' else values[plan]
-        selected_schedule={start:float(target[keys.index(key)]) if plan!='none' else 0. for start,target in schedule.items()}
-        centre,unallowed,delivered=simulate(settings,scenario_rows[key],initial,eta_c,eta_d,used_allowance=usage,export_schedule=selected_schedule)
-        centre_safe=bool(acceptable(settings,rows,np.asarray([[r['soc'] for r in centre]]),np.asarray([[r['outside_window_import_kw'] for r in centre]]))[0])
-        states=simulate_paths(settings,rows,scenario_net,initial,eta_c,eta_d,usage,export_schedule=selected_schedule)[0]
-        lower=states.min(axis=0);upper=states.max(axis=0);projection=[]
+    confidence={k:v['confidence'] for k,v in SCENARIOS.items()}
+    available={k:0. for k in confidence}
+    schedules={}
+    values=dict(available)
+    reserve_soc=min(100,settings.minimum_soc+100*settings.reserve_kwh/settings.battery_capacity_kwh)
+    projections={}
+    for plan in ('none',*confidence):
+        selected_schedule=schedules.get(plan,{})
+        amount=values.get(plan,0.)
+        requested=sum(selected_schedule.values())
+        states,outside,delivered,flows=simulate_paths(settings,rows,net,initial,eta_c,eta_d,usage,
+            export_schedule=selected_schedule,record_flows=True,standby_kw=standby_kw)
+        unallowed=(outside*hours).sum(axis=1)
+        delivered_ok=delivered>=requested-DELIVERY_TOLERANCE_KWH
+        success=float((acceptable(settings,rows,states,outside)&delivered_ok).mean())
+        if plan=='none':
+            imports=float(unallowed.mean())
+            baseline=success
+            # Export cannot resolve an existing reserve or import shortfall.
+            eligible={k:c for k,c in confidence.items() if trusted and baseline>=c}
+            if eligible:
+                stored,_=allowances(settings,rows,net,initial,eta_c,eta_d,usage,None,standby_kw=standby_kw)
+                available.update({k:confident_amount(stored,c) for k,c in eligible.items()})
+                schedules=plan_exports(settings,rows,net,initial,eta_c,eta_d,usage,eligible,standby_kw)
+                if peak:values.update({k:v[peak[0]] for k,v in schedules.items()})
+        target=confidence.get(plan,confidence['low'])
+        expected_charge=None
+        if next_charge is not None:
+            expected_charge=float(states[:,next_charge-1].mean()) if next_charge else initial
+        window_export=(flows['battery_export_kw'][:,peak]*hours[peak]).sum(axis=1)
+        outcomes={
+            'window_delivery_probability':float((window_export>=amount-DELIVERY_TOLERANCE_KWH).mean()) if amount else None,
+            'reserve_breach_probability':float((states.min(axis=1)+RESERVE_TOLERANCE_SOC<reserve_soc).mean()),
+            'minimum_soc_probability':float(((states.min(axis=1)<=settings.minimum_soc+RESERVE_TOLERANCE_SOC)
+                                             | (initial<=settings.minimum_soc)).mean()),
+            'unexpected_import_probability':float((unallowed>IMPORT_TOLERANCE_KWH).mean()),
+            'export_delivery_probability':float(delivered_ok.mean()) if requested else None,
+            'schedule_success_probability':success,
+            'next_charging_window':rows[next_charge]['time'] if next_charge is not None else None,
+            'expected_soc_at_next_charge':expected_charge,
+        } if trusted else None
+        lower,median,upper=np.percentile(states,[10,50,90],axis=0)
+        means={k:flows[k].mean(axis=0) for k in ('requested_discharge_kw','battery_discharge_kw','grid_import_kw','battery_export_kw')}
+        del flows
+        projection=[]
         for i,r in enumerate(rows):
             projection.append({'time':r['time'],'hours':r['hours'],'peak_window':r['peak_window'],
-                               'charging_window':any(inside(pd.Timestamp(r['time']).tz_convert(settings.timezone),w.start,w.end) for w in settings.charging_windows),
-                               'soc_point':centre[i]['soc'] if soc is not None else None,
+                               'charging_window':charging[i],
+                               'soc_point':float(median[i]) if soc is not None else None,
                                'soc_scenario_low':float(lower[i]) if soc is not None else None,
                                'soc_scenario_high':float(upper[i]) if soc is not None else None,
-                               'load_scenario_kw':scenario_rows[key][i]['load_scenario_kw'],
-                               'solar_scenario_kw':scenario_rows[key][i]['solar_scenario_kw'],
-                               **{f:centre[i][f] for f in ('requested_discharge_kw','battery_discharge_kw','grid_import_kw','battery_export_kw')}})
-        projections[plan]={'requested_export_kwh':amount,'modeled_export_kwh':round(sum(centre[i]['battery_export_kw']*rows[i]['hours'] for i in peak),3),
-                           'total_modeled_export_kwh':round(delivered,3),
-                           'total_requested_export_kwh':round(sum(selected_schedule.values()),3),
+                               'load_scenario_kw':float(load[i]),'solar_scenario_kw':float(solar[i]),
+                               **{k:float(v[i]) for k,v in means.items()}})
+        projections[plan]={'requested_export_kwh':amount,'modeled_export_kwh':round(float(window_export.mean()),3),
+                           'total_modeled_export_kwh':round(float(delivered.mean()),3),
+                           'total_requested_export_kwh':round(requested,3),
                            'export_windows':[{'start':rows[period[0]]['time'],
                                               'end':(pd.Timestamp(rows[period[-1]]['time'])+pd.Timedelta(hours=rows[period[-1]]['hours'])).isoformat(),
                                               'requested_export_kwh':selected_schedule.get(period[0],0.),
                                               'discharge_rate_kw':export_rate(pd.Timestamp(rows[period[0]]['time']).tz_convert(settings.timezone),settings)} for period in periods_export],
-                           'discharge_rate_kw':export_rate(pd.Timestamp(rows[peak[0]]['time']).tz_convert(settings.timezone),settings) if peak else 0.,'scenario':SCENARIOS[key],
-                           'baseline_feasible':bool(baseline_safe[keys.index(key)]) if trusted else None,
-                           'scenario_feasible':centre_safe if trusted else None,'unallowed_import_kwh':round(unallowed,3),
-                           'flow_basis':'Selected 12-hour energy scenario with a separate allowance for each export window at its configured discharge rate',
+                           'discharge_rate_kw':export_rate(pd.Timestamp(rows[peak[0]]['time']).tz_convert(settings.timezone),settings) if peak else 0.,'scenario':SCENARIOS.get(plan,{'name':'No export','confidence':None}),
+                           'outcomes':outcomes,
+                           'baseline_feasible':baseline>=target if trusted else None,
+                           'scenario_feasible':success>=target if trusted else None,
+                           'unallowed_import_kwh':round(float(unallowed.mean()),3),
+                           'flow_basis':'Mean power and median charge across complete sampled paths under this schedule',
                            'policy':POLICY,'forecast':projection}
     return available,values,projections,imports,peak,cutoff
 
@@ -211,13 +242,13 @@ class Forecaster:
         if need_load:
             weather_available=True
             try:
-                weather=consumption_weather(settings,cache_hours[0],cache_hours[-1]+pd.Timedelta(hours=1)).reindex(cache_hours)
+                weather=consumption_weather(settings,cache_hours[0]-pd.Timedelta(hours=24),cache_hours[-1]+pd.Timedelta(hours=1))
             except Exception as exc:
                 weather_available=False
                 warnings.append(f'Chosen weather model unavailable: {exc}')
                 if ready_load:raise ValueError('Selected weather unavailable for consumption forecast') from exc
                 weather=pd.DataFrame({'temperature_2m':20.,'shortwave_radiation':0.},index=cache_hours)
-            calendar=Calendar(settings).load();f=features(weather,settings,calendar).reindex(cache_hours)
+            calendar=Calendar(settings).load();f=features(weather.reindex(cache_hours),settings,calendar)
             if calendar.summary(hours)['missing_school_hours']:warnings.append('School calendar does not cover the forecast period.')
             history_start=hours[0]-pd.Timedelta(days=58)
             policy=active_policy(settings,'load');history_entities=policy['entities'] or settings.historical_consumption_entities
@@ -225,6 +256,7 @@ class Forecaster:
             observed=splice(recent,history_entities,policy['combine']) if not recent.empty else pd.Series(dtype=float,index=pd.DatetimeIndex([],tz='UTC'))
             context,quality=quality_frame(observed,settings,'load',policy['max_power_kw'],corrections=policy['corrections'],minmax=target_bounds(recent,history_entities))
             metadata=load_context_metadata(recent,history_entities,settings,quality,policy['combine'],policy['max_power_kw'])
+            context['temperature_2m']=weather.temperature_2m.reindex(context.index)
             context.attrs={};f.attrs={}
             f=pd.concat([context,f]).sort_index();attach_load_context(f,metadata)
             profile=read_json('model-load',{}).get('hour_profile',{})
@@ -294,13 +326,14 @@ class Forecaster:
         if cached_weather:warnings.append('Open-Meteo is temporarily unavailable. The forecast uses recent cached weather.')
         missing=[name for name in ('load_kw','solar_kw','battery_kw') if live.get(name) is None]
         if missing:warnings.append('Live HA readings unavailable: '+', '.join(missing)+'. Historical forecasts remain in use.')
+        standby_kw=eta_meta.get('standby_kw',0.) if battery_ready else 0.
         eta_c=eta_meta.get('charge_efficiency',.9) if battery_ready else .9; eta_d=eta_meta.get('discharge_efficiency',.9) if battery_ready else .9
         usage=allowance_used(settings,now)
         periods,history=energy_scenarios(settings,rows,now)
         trusted=trusted and bool(periods['periods'])
         history['status']='Forecast available; coverage not established' if trusted else 'Awaiting calibrated models and current SoC'
         mapping={'low':10,'middle':50,'high':90}
-        available,values,projections,imports,peak_indices,cutoff=project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods)
+        available,values,projections,imports,peak_indices,cutoff=project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods,standby_kw=standby_kw)
         if force or elapsed-self.history_at>=300:
             try:
                 self.history_cache=chart_history(settings,now);self.history_at=elapsed
@@ -316,7 +349,7 @@ class Forecaster:
         result={'updated_at':now.isoformat(),'valid_until':valid_until.isoformat(),
                 'weather_cached':cached_weather,'weather_data_at':weather_data_at.isoformat() if weather_data_at is not None else None,
                 'ready':trusted,'peak_active':export_active(now.tz_convert(settings.timezone),settings),
-                'percentiles':mapping,'percentile_basis':'Scenario labels only; see scenarios for separate solar/load input quantiles','horizon_hours':round((end-now).total_seconds()/3600,2),'scenarios':SCENARIOS,'energy_period_forecast':periods['periods'],'energy_period_basis':periods['basis'],'excess_kwh':available,'achievable_export_kwh':values,
+                'percentiles':mapping,'percentile_basis':'Allowance percentiles correspond to 90%, 50% and 10% target success rates','horizon_hours':round((end-now).total_seconds()/3600,2),'scenarios':SCENARIOS,'energy_period_forecast':periods['periods'],'energy_period_basis':periods['basis'],'excess_kwh':available,'achievable_export_kwh':values,
                 'excess_percent':{k:round(v/settings.battery_capacity_kwh*100,2) for k,v in available.items()},
                 'achievable_export_percent':{k:round(v/eta_d/settings.battery_capacity_kwh*100,2) for k,v in values.items()},
                 'forecast':chart,'soc_projections':projections,'actual_history':actual_history,
@@ -330,9 +363,10 @@ class Forecaster:
                 'warnings':warnings,'live':live,'outside_window_import_kwh':round(imports,3),
                 'model_updated_at':{'load':pd.Timestamp(self.load_at,unit='s',tz='UTC').isoformat(),'solar':pd.Timestamp(self.solar_at,unit='s',tz='UTC').isoformat()},
                 'uncertainty':history,'load_point_method':read_json('model-load',{}).get('point_method',{'head':'middle','baseline_weight':0}),'load_forecast_basis':LOAD_PIPELINE,'soc_band_method':POLICY,'weather_model':settings.weather_model,'quality_policy':QUALITY_POLICY,'source_policy':active_policy(settings,'load'),
-                'calibration':{'charge_efficiency':eta_c,'discharge_efficiency':eta_d},
+                'calibration':{'charge_efficiency':eta_c,'discharge_efficiency':eta_d,'standby_kw':standby_kw},
                 'used_window_allowance_kwh':usage,
                 'energy_metric_basis':{'excess_kwh':'Stored battery energy above forecast household needs and configured minimum/reserve; not capped by export power or peak time',
                                        'achievable_export_kwh':'AC energy deliverable to the grid in the current/upcoming peak; limited by excess, discharge losses, inverter power and remaining time'},
-                'note':'Conservative uses P10 solar/P90 consumption per 12-hour block, middle P50/P50, optimistic P90/P10. Blocks are 06:00–18:00 and 18:00–06:00 local time. Each block follows the forecast hourly shape. A single trajectory per scenario determines its export allowance over the full forecast at the same fixed discharge rate. Every charging and export window is simulated; export allowances are allocated in time order. Shading spans scenarios under the same per-window export targets; it is not a probability interval.'}
+                'note':'Each plan uses a common export schedule across all samples. Success requires delivery, reserve and import limits over the full forecast. Shading shows pointwise P10–P90 charge. Simulated probabilities have not been validated against battery outcomes.'}
+
         return result

@@ -14,6 +14,7 @@ from .setup import forecast_training_window, inspect_setup
 from .datasets import build_dataset, list_datasets
 from .models import train, list_models, list_candidates, promote_candidate, delete_candidate, clean_model_storage
 from .forecast import Forecaster, SOC_MAX_AGE
+from . import battery_outcomes
 from .battery import POLICY, export_active
 
 log=logging.getLogger('energy-tool')
@@ -64,6 +65,8 @@ async def update_forecast(force=False):
             forecast=result; last_error=None
             try:write_json('forecast',result)
             except OSError:log.warning('Could not save forecast',exc_info=True)
+            try:await asyncio.to_thread(battery_outcomes.update,current_settings,result)
+            except Exception:log.warning('Battery outcome tracking failed',exc_info=True)
         return current_forecast()
 
 def invalidate_forecast():
@@ -72,11 +75,12 @@ def invalidate_forecast():
     forecaster=Forecaster(); forecast={}
     write_json('forecast',{})
 
-def start_job(label,fn,report_error=True):
+def start_job(label,fn,report_error=True,*,model_results=None):
     global busy
     if busy: raise HTTPException(409,'Another dataset or calibration job is running. Wait for it to finish.')
     busy=True; id=uuid.uuid4().hex[:12]
     jobs[id]={'id':id,'label':label,'status':'running','message':'Starting','started_at':pd.Timestamp.now(tz='UTC').isoformat()}
+    if model_results is not None:jobs[id]['model_results']=model_results
     def progress(msg):
         jobs[id]['message']=msg
         log.info('%s: %s',label,msg)
@@ -371,7 +375,10 @@ def dashboard():
     battery={**battery,'enabled':current.battery_auto_train_enabled,'cadence':current.battery_auto_train_cadence,
              'history_days':current.battery_auto_train_history_days,'validation_days':current.battery_auto_train_validation_days,
              'next_run':battery.get('next_run')}
-    return {'candidates':list_candidates(),'forecast':current_forecast(),'live':{**live,'soc_age_seconds':snapshot_age(live),'ha_snapshot_age_seconds':snapshot_age(live)},'models':list_models(),'datasets':list_datasets(current),'jobs':list(jobs.values())[-20:],'error':last_error or live_error,'busy':busy,'battery_auto_training':battery,'forecast_auto_training':automatic}
+    return {'battery_outcomes':battery_outcomes.report(),'candidates':list_candidates(),'forecast':current_forecast(),'live':{**live,'soc_age_seconds':snapshot_age(live),'ha_snapshot_age_seconds':snapshot_age(live)},'models':list_models(),'datasets':list_datasets(current),'jobs':list(jobs.values())[-20:],'error':last_error or live_error,'busy':busy,'battery_auto_training':battery,'forecast_auto_training':automatic}
+
+@app.get('/api/battery-outcomes')
+def get_battery_outcomes(): return battery_outcomes.report()
 
 @app.get('/api/forecast')
 def get_forecast(): return current_forecast()
@@ -401,6 +408,44 @@ async def build(body:dict):
 
 @app.get('/api/models')
 def models(): return list_models()
+
+def calibration_options(current,dataset_id):
+    if dataset_id=='battery':return None
+    if dataset_id in current.forecast_auto_training:
+        return current.forecast_auto_training[dataset_id]
+    previous=read_json('dataset-'+dataset_id,{}).get('request',{})
+    if dataset_id=='load':
+        sources=current.historical_consumption_entities or [current.consumption_entity]
+    else:
+        sources=[next(b.entity for b in solar_banks(current) if 'solar-'+b.id==dataset_id)]
+    options={key:previous[key] for key in ('combine','max_power_kw','interpolate_hours','unit') if previous.get(key) is not None}
+    return ForecastTraining(entities=previous.get('entities') or sources,**options)
+
+
+@app.post('/api/train-all')
+async def calibrate_all():
+    current=settings
+    if not current.ha_token:raise HTTPException(400,'Connect to Home Assistant before calibrating all models.')
+    results={key:'Waiting' for key in [*forecast_training_ids(current),'battery']}
+
+    async def run(progress):
+        for dataset_id in results:
+            if read_json('candidate-'+dataset_id):
+                results[dataset_id]='Skipped · candidate awaiting review'
+                continue
+            results[dataset_id]='Calibrating'
+            try:
+                options=calibration_options(current,dataset_id)
+                now=pd.Timestamp.now(tz=current.timezone)
+                status=read_json(training_status_file(dataset_id),{})
+                await run_automatic_training(current,dataset_id,options,now,status,progress)
+                results[dataset_id]='Activated'
+            except Exception as exc:
+                log.exception('Calibration failed for %s',dataset_id)
+                results[dataset_id]='Failed · '+str(exc)
+
+    return start_job('Calibrate all models',run,report_error=False,model_results=results)
+
 
 @app.post('/api/train/{dataset_id}')
 async def calibration(dataset_id:str):

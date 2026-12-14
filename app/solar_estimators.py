@@ -30,3 +30,40 @@ class SolarEnergyModel:
         prediction=self.irradiance(x)*self.scale_
         if self.residual_ is not None:prediction+=self.residual_.predict(x.reindex(columns=self.feature_name_))
         return np.maximum(0,prediction)
+
+
+def compare_points(settings,x,y,times,methods,train_end,development,dev_predictions,
+                   cases,predictions,baseline,baseline_energy,point_method):
+    """Replay alternative point forecasts without changing quantiles or saving candidates."""
+    import pandas as pd
+    from .forecast_policy import calibrated_point,fit_calibration
+    from .study import fitting_weights,normalized,paired_bootstrap,summarize
+
+    def replay(model,issues,original,calibration=None):
+        forecasts=[]
+        for case,q in zip(issues,original):
+            features=case['x']
+            point=model.predict(features.reindex(columns=x.columns))
+            point=calibrated_point(point,features.lead_hours,calibration)
+            point[~case['daylight']]=0
+            forecasts.append({**q,'point':point})
+        return summarize(issues,forecasts,settings,'solar')
+
+    def metrics(result):
+        return {key:result[key] for key in ('daytime','daily','horizons')}
+
+    report={'validation_start':str(cases[0]['origin']),'validation_end':str(cases[-1]['end']),
+            'issue_days':baseline['distinct_issue_days'],'lightgbm':{**metrics(baseline),'point_method':point_method}}
+    cutoff=development['start']
+    early=times+pd.Timedelta(hours=1)<=cutoff
+    for family in ('physical','residual'):
+        # Estimate the scale and residuals again at each cutoff, before seeing its targets.
+        probe=SolarEnergyModel(family).fit(x.loc[early],y[early],fitting_weights(times[early],methods[early],cutoff))
+        _,_,records=replay(probe,development['cases'],dev_predictions)
+        calibration=fit_calibration(records,grouped=True,solar=True)
+        model=SolarEnergyModel(family).fit(x,y,fitting_weights(times,methods,train_end))
+        result,energy,_=replay(model,cases,predictions,calibration)
+        report[family]={**metrics(result),'scale_kw':model.scale_,
+                        'relative_to_lightgbm':normalized(result,baseline,'solar'),
+                        'paired_vs_lightgbm':{h:paired_bootstrap(energy[h],baseline_energy[h]) for h in ('daily','24','48','72')}}
+    return report

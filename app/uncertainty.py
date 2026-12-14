@@ -106,14 +106,13 @@ def sample(settings,load_q,solar_qs,seed=None,rho=None,solar_rho=None,times=None
 def energy_period_profiles(settings,rows,load,solar):
     """P10/P50/P90 energy for fixed local 06–18 and 18–06 windows.
 
-    Quantiles follow integration of complete sampled paths. Scale the shared
-    hourly shape to each window total. Partial windows use only their forecast
+    Quantiles follow integration of complete sampled paths. Partial windows use only their forecast
     portion; local clock windows naturally span 11/13 hours at DST transitions.
     """
     weights=np.asarray([r['hours'] for r in rows])
     local=pd.DatetimeIndex([r['time'] for r in rows]).tz_convert(settings.timezone).tz_localize(None)
     anchors=(local-pd.Timedelta(hours=6)).floor('12h')+pd.Timedelta(hours=6)
-    profiles={k:np.zeros((3,len(rows))) for k in ('load','solar')};periods=[]
+    periods=[]
     for anchor in dict.fromkeys(anchors):
         anchor=pd.Timestamp(anchor);indices=np.flatnonzero(anchors==anchor);w=weights[indices]
         start=anchor.tz_localize(settings.timezone)
@@ -123,14 +122,9 @@ def energy_period_profiles(settings,rows,load,solar):
                'forecast_hours':float(w.sum()),'partial_period':bool(w.sum()<duration-1e-8)}
         for name,paths in (('load',load),('solar',solar)):
             totals=np.percentile((paths[:,indices]*w).sum(axis=1),[10,50,90])
-            shape=np.maximum(0,np.asarray([rows[i][name+'_middle'] for i in indices],float))
-            energy=float(shape@w)
-            if energy<=1e-12:
-                shape=paths[:,indices].mean(axis=0);energy=float(shape@w)
-            if energy>1e-12:profiles[name][:,indices]=totals[:,None]*shape[None,:]/energy
             entry[name+'_kwh']=dict(zip(('low','middle','high'),totals.tolist()))
         periods.append(entry)
-    return {**profiles,'periods':periods,'basis':'Sampled energy quantiles for local 06:00–18:00 and 18:00–06:00 windows; shared hourly shapes scaled to each total; partial windows use only their forecast portion'}
+    return {'load':load,'solar':solar,'periods':periods,'basis':'Sampled energy quantiles for local 06:00–18:00 and 18:00–06:00 windows; partial windows use only their forecast portion'}
 
 
 def evidence_signature(settings):
@@ -143,7 +137,7 @@ def evidence_signature(settings):
 
 
 def energy_scenarios(settings,rows,now):
-    """Sample energy totals for the three fixed-shape battery scenarios."""
+    """Keep paired paths for dispatch and summarize energy separately."""
     from .config import read_json
     # Each hourly draw is held through all dispatch substeps of that hour.
     codes,unique=pd.factorize(pd.DatetimeIndex([r['time'] for r in rows]).floor('h'))
@@ -162,5 +156,5 @@ def energy_scenarios(settings,rows,now):
             'issue_hour_utc':pd.Timestamp(now).hour,
             'cumulative_energy_validation':read_json('aggregate-assessment',{}).get('active_sampled_energy',{}) if read_json('aggregate-assessment',{}).get('active_signature')==evidence_signature(settings) else {},
             'validation_basis':'Retrospective sampled cumulative energy; not validated battery-outcome coverage',
-            'note':'Sampled load/solar paths supply 12-hour energy quantiles; battery projections use the three fixed-shape scenarios. Three marginal heads assume interpolated/extrapolated tails. Small samples give unstable percentiles.'}
+            'note':'Each sampled load and solar path runs through the full battery forecast. Three marginal heads assume interpolated/extrapolated tails. Small samples give unstable percentiles.'}
     return periods,status

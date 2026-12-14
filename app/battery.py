@@ -27,7 +27,7 @@ def window_day(t,w):
 IMPORT_TOLERANCE_KWH=.01
 RESERVE_TOLERANCE_SOC=.001
 DELIVERY_TOLERANCE_KWH=.001
-POLICY='monte-carlo-battery-v3'
+POLICY='monte-carlo-battery-v5'
 
 
 def export_mask(settings,rows,cutoff=None):
@@ -125,17 +125,37 @@ def path_limits(n,maximum,feasible):
     return lower/100
 
 
-def allowances(settings,rows,net,soc,eta_c,eta_d,usage,cutoff,include_stored=True,standby_kw=0.):
+def recovery_check(settings,rows,baseline,imports):
+    """Compare each proposed path with the same household and weather without export."""
+    hours=np.array([r['hours'] for r in rows])
+    reserve=min(100,settings.minimum_soc+100*settings.reserve_kwh/settings.battery_capacity_kwh)
+    shortfall=(baseline+RESERVE_TOLERANCE_SOC<reserve)|(imports>1e-9)
+    # Match the no-export charge BEFORE a shortfall and throughout it. Comparing
+    # only its end could mistake both paths hitting minimum charge for recovery.
+    recover=shortfall.copy()
+    recover[:,:-1]|=shortfall[:,1:]
+    floor=np.where(recover,baseline,reserve)-RESERVE_TOLERANCE_SOC
+
+    def check(states,outside):
+        added_import=(np.maximum(0,outside-imports)*hours).sum(axis=1)
+        return (states>=floor).all(axis=1)&(added_import<=IMPORT_TOLERANCE_KWH)
+    return check
+
+
+def allowances(settings,rows,net,soc,eta_c,eta_d,usage,cutoff,include_stored=True,standby_kw=0.,check=None):
     """Shared counterfactual searches for stored excess and achievable export."""
     reserve_soc=min(100,settings.minimum_soc+100*settings.reserve_kwh/settings.battery_capacity_kwh)
     n=len(net)
+    if check is None:
+        base,imports,_=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,standby_kw=standby_kw)
+        check=recovery_check(settings,rows,base,imports)
     def can_remove(amount):
         candidate,outside,_=simulate_paths(settings,rows,net,soc-100*amount/settings.battery_capacity_kwh,eta_c,eta_d,usage,standby_kw=standby_kw)
-        return acceptable(settings,rows,candidate,outside)
+        return check(candidate,outside)
 
     def can_export(amount):
         candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,amount,cutoff,standby_kw=standby_kw)
-        return acceptable(settings,rows,candidate,outside)&(delivered>=amount-DELIVERY_TOLERANCE_KWH)
+        return check(candidate,outside)&(delivered>=amount-DELIVERY_TOLERANCE_KWH)
 
     maximum=max(0,(soc-reserve_soc)*settings.battery_capacity_kwh/100)
     stored=path_limits(n,maximum,can_remove) if include_stored else np.zeros(n)
@@ -151,21 +171,27 @@ def confident_amount(amounts,confidence):
 
 
 def plan_exports(settings,rows,net,soc,eta_c,eta_d,usage,confidence,standby_kw=0.):
-    """Lock in one common target per window before sizing the next window."""
+    """Size each window against the same paths with only earlier exports enabled."""
     schedules={key:{} for key in confidence}
+    probabilities={key:{} for key in confidence}
     for period in export_periods(settings,rows):
         start=period[0]
         maximum=sum(rows[i]['hours']*export_rate(pd.Timestamp(rows[i]['time']).tz_convert(settings.timezone),settings) for i in period)
-        # Plans with identical commitments can share the same path searches.
         limits={}
         for key,schedule in schedules.items():
             prefix=tuple(schedule.values())
             if prefix not in limits:
-                committed=sum(prefix)
+                # Keep the actual charge, grid usage and delivery on each path.
+                # An earlier missed target must not count against this window.
+                base,imports,prior=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
+                    export_schedule=schedule,standby_kw=standby_kw)
+                check=recovery_check(settings,rows,base,imports)
                 def feasible(amount):
                     candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
                         export_schedule={**schedule,start:amount},standby_kw=standby_kw)
-                    return acceptable(settings,rows,candidate,outside)&(delivered>=committed+amount-DELIVERY_TOLERANCE_KWH)
+                    return check(candidate,outside)&(delivered-prior>=amount-DELIVERY_TOLERANCE_KWH)
                 limits[prefix]=path_limits(len(net),maximum,feasible)
-            schedule[start]=confident_amount(limits[prefix],confidence[key])
-    return schedules
+            amount=confident_amount(limits[prefix],confidence[key])
+            schedule[start]=amount
+            probabilities[key][start]=float((limits[prefix]>=amount).mean()) if amount else None
+    return schedules,probabilities

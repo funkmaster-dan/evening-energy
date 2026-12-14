@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.0
+
+- Set export targets independently for each window while carrying forward simulated charge and grid use. An earlier export can proceed if the battery recovers before an unrelated shortfall.
+- Show planned kWh above each window and separate window success from full forecast risks. The forecast API now includes each window’s success probability.
+- Put plan selection and the battery chart first on Overview. Simplify mobile totals, model management, settings and error messages.
+
 ## v1.6.0
 
 - Plan export across all tariff windows using the same simulated consumption and solar paths. Each plan accounts for battery reserve and grid import limits.

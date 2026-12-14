@@ -8,7 +8,7 @@ from .forecast_policy import record_issue,settled_records,recent_correction,SETT
 from .load_training import LoadPredictor
 from .quality import QUALITY_POLICY, active_policy, LOAD_PIPELINE, quality_frame, target_bounds, load_context_metadata, attach_load_context
 from .uncertainty import energy_scenarios
-from .battery import (inside, export_active, export_rate, window_day, simulate_paths, allowances, acceptable, export_periods, plan_exports, confident_amount,
+from .battery import (inside, export_active, export_rate, window_day, simulate_paths, allowances, acceptable, recovery_check, export_periods, plan_exports, confident_amount,
                       POLICY, IMPORT_TOLERANCE_KWH, RESERVE_TOLERANCE_SOC, DELIVERY_TOLERANCE_KWH)
 
 SOC_MAX_AGE = pd.Timedelta(minutes=15)
@@ -100,7 +100,7 @@ def project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods,standby_kw=0.):
         cutoff=pd.Timestamp(rows[last]['time'])+pd.Timedelta(hours=rows[last]['hours'])
     confidence={k:v['confidence'] for k,v in SCENARIOS.items()}
     available={k:0. for k in confidence}
-    schedules={}
+    schedules={};probabilities={}
     values=dict(available)
     reserve_soc=min(100,settings.minimum_soc+100*settings.reserve_kwh/settings.battery_capacity_kwh)
     projections={}
@@ -116,13 +116,14 @@ def project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods,standby_kw=0.):
         if plan=='none':
             imports=float(unallowed.mean())
             baseline=success
-            # Export cannot resolve an existing reserve or import shortfall.
-            eligible={k:c for k,c in confidence.items() if trusted and baseline>=c}
-            if eligible:
-                stored,_=allowances(settings,rows,net,initial,eta_c,eta_d,usage,None,standby_kw=standby_kw)
-                available.update({k:confident_amount(stored,c) for k,c in eligible.items()})
-                schedules=plan_exports(settings,rows,net,initial,eta_c,eta_d,usage,eligible,standby_kw)
+            check=recovery_check(settings,rows,states,outside)
+            if trusted:
+                stored,_=allowances(settings,rows,net,initial,eta_c,eta_d,usage,None,standby_kw=standby_kw,check=check)
+                available={k:confident_amount(stored,c) for k,c in confidence.items()}
+                schedules,probabilities=plan_exports(settings,rows,net,initial,eta_c,eta_d,usage,confidence,standby_kw)
                 if peak:values.update({k:v[peak[0]] for k,v in schedules.items()})
+        export_success=float((check(states,outside)&delivered_ok).mean()) if requested else None
+        window_rates=probabilities.get(plan,{})
         target=confidence.get(plan,confidence['low'])
         expected_charge=None
         if next_charge is not None:
@@ -136,6 +137,7 @@ def project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods,standby_kw=0.):
             'unexpected_import_probability':float((unallowed>IMPORT_TOLERANCE_KWH).mean()),
             'export_delivery_probability':float(delivered_ok.mean()) if requested else None,
             'schedule_success_probability':success,
+            'export_success_probability':export_success,
             'next_charging_window':rows[next_charge]['time'] if next_charge is not None else None,
             'expected_soc_at_next_charge':expected_charge,
         } if trusted else None
@@ -157,11 +159,12 @@ def project(settings,rows,soc,eta_c,eta_d,usage,trusted,periods,standby_kw=0.):
                            'export_windows':[{'start':rows[period[0]]['time'],
                                               'end':(pd.Timestamp(rows[period[-1]]['time'])+pd.Timedelta(hours=rows[period[-1]]['hours'])).isoformat(),
                                               'requested_export_kwh':selected_schedule.get(period[0],0.),
+                                              'success_probability':window_rates.get(period[0]),
                                               'discharge_rate_kw':export_rate(pd.Timestamp(rows[period[0]]['time']).tz_convert(settings.timezone),settings)} for period in periods_export],
                            'discharge_rate_kw':export_rate(pd.Timestamp(rows[peak[0]]['time']).tz_convert(settings.timezone),settings) if peak else 0.,'scenario':SCENARIOS.get(plan,{'name':'No export','confidence':None}),
                            'outcomes':outcomes,
                            'baseline_feasible':baseline>=target if trusted else None,
-                           'scenario_feasible':success>=target if trusted else None,
+                           'scenario_feasible':all(v is None or v>=target for v in window_rates.values()) if trusted and requested else None,
                            'unallowed_import_kwh':round(float(unallowed.mean()),3),
                            'flow_basis':'Mean power and median charge across complete sampled paths under this schedule',
                            'policy':POLICY,'forecast':projection}
@@ -353,10 +356,10 @@ class Forecaster:
                 'excess_percent':{k:round(v/settings.battery_capacity_kwh*100,2) for k,v in available.items()},
                 'achievable_export_percent':{k:round(v/eta_d/settings.battery_capacity_kwh*100,2) for k,v in values.items()},
                 'forecast':chart,'soc_projections':projections,'actual_history':actual_history,
-                'export_policy':{'name':POLICY,'schedule':'Every forecast export window uses its configured discharge rate and its own energy allowance, allocated in time order','discharge_rate_kw':projections['middle']['discharge_rate_kw'],
+                'export_policy':{'name':POLICY,'schedule':'Each window has its own success target and carries forward the simulated charge and grid use from earlier windows','discharge_rate_kw':projections['middle']['discharge_rate_kw'],
                     'safety_horizon_hours':round((end-now).total_seconds()/3600,2),'safety_end':end.isoformat(),'horizon_basis':'Safety checks use the complete configured forecast period',
-                    'reserve_rule':'Retain configured minimum plus reserve at every forecast step',
-                    'import_rule':'No household imports beyond configured charging-window allowances, including baseline imports',
+                    'reserve_rule':'Keep reserve or match the no-export charge before and during an existing shortfall',
+                    'import_rule':'No additional imports beyond the configured allowances compared with no export',
                     'import_tolerance_kwh':IMPORT_TOLERANCE_KWH,'reserve_tolerance_soc':RESERVE_TOLERANCE_SOC,'delivery_tolerance_kwh':DELIVERY_TOLERANCE_KWH,
                     'execution':'Advisory only; external controllers must execute this schedule to share its assumptions'},
                 'planned_export_window':{'start':rows[peak_indices[0]]['time'],'end':cutoff.isoformat(),'discharge_rate_kw':projections['middle']['discharge_rate_kw']} if peak_indices else None,
@@ -367,6 +370,6 @@ class Forecaster:
                 'used_window_allowance_kwh':usage,
                 'energy_metric_basis':{'excess_kwh':'Stored battery energy above forecast household needs and configured minimum/reserve; not capped by export power or peak time',
                                        'achievable_export_kwh':'AC energy deliverable to the grid in the current/upcoming peak; limited by excess, discharge losses, inverter power and remaining time'},
-                'note':'Each plan uses a common export schedule across all samples. Success requires delivery, reserve and import limits over the full forecast. Shading shows pointwise P10–P90 charge. Simulated probabilities have not been validated against battery outcomes.'}
+                'note':'Window success compares adding that export to the earlier schedule. Export success covers all windows without creating or worsening a shortfall. Schedule success counts all shortfalls, including those present with no export. Shading shows pointwise P10–P90 charge. Simulated probabilities have not been validated against battery outcomes.'}
 
         return result

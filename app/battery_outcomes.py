@@ -2,8 +2,8 @@
 import sqlite3
 import numpy as np
 import pandas as pd
-from .battery import inside, window_day, DELIVERY_TOLERANCE_KWH, IMPORT_TOLERANCE_KWH, RESERVE_TOLERANCE_SOC
-from .config import DATA, read_json, write_json
+from .battery import additional_imports, simulate_paths, inside, window_day, DELIVERY_TOLERANCE_KWH, IMPORT_TOLERANCE_KWH, RESERVE_TOLERANCE_SOC
+from .config import Settings, DATA, read_json, write_json
 
 STORE = 'battery-outcomes'
 
@@ -34,7 +34,12 @@ def capture(settings, forecast, now):
                             settings.battery_power_entity, settings.battery_soc_entity],
                   sign=read_json('model-battery',{}).get('power_sign',1),
                   gap_seconds=max(300,3*settings.live_interval_seconds), charging=list(charging.values()))
-    return dict(issued=forecast['updated_at'], start=window['start'], end=window['end'],
+    # Freeze only simulation inputs. Never store connection credentials here.
+    inputs['replay']=dict(settings=settings.model_dump(include={'timezone','export_windows','charging_windows',
+        'minimum_soc','reserve_kwh','battery_capacity_kwh','battery_charge_limit_kw','battery_discharge_limit_kw'}),
+        soc=forecast['live']['soc'],calibration=forecast['calibration'],usage=forecast['used_window_allowance_kwh'],
+        rows=[dict(time=r['time'],hours=r['hours']) for r in forecast['forecast']])
+    return dict(import_risk_percent=settings.import_risk_percent,issued=forecast['updated_at'], start=window['start'], end=window['end'],
                 horizon_end=forecast['export_policy']['safety_end'], plans=plans, inputs=inputs,
                 reserve_soc=min(100,settings.minimum_soc+100*settings.reserve_kwh/settings.battery_capacity_kwh),
                 minimum_soc=settings.minimum_soc)
@@ -60,7 +65,7 @@ def readings(inputs, start, end):
     net = power.load - power.solar - power.battery
     # Solar surplus alone is not battery export. Home demand takes priority.
     export = np.minimum(power.battery.clip(lower=0),(-net).clip(lower=0))
-    return export, net.clip(lower=0), frame.soc.dropna()
+    return export, net.clip(lower=0), frame.soc.dropna(), power.load-power.solar
 
 
 def covered(series, start, end, gap):
@@ -82,13 +87,31 @@ def energy(power, start, end):
     return float(power.reindex(edges[:-1],method='ffill').to_numpy() @ hours)
 
 
+def replay(inputs,plan,demand):
+    settings=Settings(**inputs['settings'])
+    rows=inputs['rows']
+    edges=pd.DatetimeIndex([r['time'] for r in rows])
+    edges=edges.append(pd.DatetimeIndex([edges[-1]+pd.Timedelta(hours=rows[-1]['hours'])]))
+    times=demand.index.union(edges).sort_values()
+    duration=(times[1:]-times[:-1]).total_seconds()/3600
+    cumulative=np.r_[0,np.cumsum(demand.reindex(times[:-1],method='ffill').to_numpy()*duration)]
+    hours=np.array([r['hours'] for r in rows])
+    net=np.diff(cumulative[times.get_indexer(edges)])/hours
+    cal=inputs['calibration']
+    def imports(schedule):
+        return simulate_paths(settings,rows,net[None,:],inputs['soc'],cal['charge_efficiency'],
+            cal['discharge_efficiency'],inputs['usage'],export_schedule=schedule,standby_kw=cal['standby_kw'])[1]
+    schedule={edges.get_loc(pd.Timestamp(w['start'])):w['requested_export_kwh'] for w in plan['windows']}
+    return float(additional_imports(imports(schedule),imports({}),hours)[0])
+
+
 def settle(record, now):
     inputs = record['inputs']
     start, end, finish = (pd.Timestamp(record[k]) for k in ('start','end','horizon_end'))
     issued = pd.Timestamp(record['issued'])
     gap = pd.Timedelta(seconds=inputs['gap_seconds'])
     if now>=end and 'export_kwh' not in record:
-        export,_,_ = readings(inputs,start,end)
+        export,_,_,_ = readings(inputs,start,end)
         power = covered(export,start,end,gap)
         actual = energy(power,start,end) if power is not None else None
         record['export_kwh'] = actual
@@ -97,7 +120,7 @@ def settle(record, now):
             plan['delivered'] = actual+DELIVERY_TOLERANCE_KWH>=target if actual is not None and target>0 else None
     if now<finish:
         return
-    export,imports,soc = readings(inputs,issued,finish)
+    export,imports,soc,demand = readings(inputs,issued,finish)
     charge = covered(soc,issued,finish,gap)
     power = covered(imports,issued,finish,gap)
     record['lowest_soc'] = record['reserve_breached'] = record['minimum_reached'] = None
@@ -122,6 +145,11 @@ def settle(record, now):
             if charge is not None:
                 plan['schedule_success'] = (shortfall<=DELIVERY_TOLERANCE_KWH
                                             and not record['reserve_breached'] and not record['unexpected_import'])
+    actual=covered(demand,issued,finish,gap)
+    if 'replay' in inputs and actual is not None:
+        plan=record['plans']['recommended']
+        extra=replay(inputs['replay'],plan,actual)
+        plan.update(replayed_extra_kwh=extra,replayed_extra=extra>IMPORT_TOLERANCE_KWH)
     del record['inputs']
 
 
@@ -146,12 +174,13 @@ def update(settings, forecast):
 def report():
     records = [{k:v for k,v in r.items() if k!='inputs'} for r in read_json(STORE,[])]
     plans = {}
-    for key in ('none','low','middle','high'):
+    for key in ('none','recommended'):
         metrics = {}
-        for metric,prediction in [('schedule_success','schedule_success_probability'),('delivered','window_delivery_probability'),('reserve_breached','reserve_breach_probability'),
+        for metric,prediction in [('replayed_extra','additional_import_probability'),('schedule_success','schedule_success_probability'),('delivered','window_delivery_probability'),('reserve_breached','reserve_breach_probability'),
                                   ('minimum_reached','minimum_soc_probability'),('unexpected_import','unexpected_import_probability')]:
             pairs = []
             for r in records:
+                if key not in r['plans']:continue
                 plan = r['plans'][key]
                 actual = plan.get(metric,r.get(metric))
                 if actual is not None and plan.get(prediction) is not None:

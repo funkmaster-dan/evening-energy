@@ -1,0 +1,36 @@
+id: example_battery_export
+alias: Follow battery export advice
+description: Follow the forecast signal inside the evening tariff window. Stop on lost or expired advice.
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.example_should_export
+    to: null
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: "/1"
+actions:
+  - if:
+      - condition: time
+        after: "18:00:00"
+        before: "21:00:00"
+      - condition: state
+        entity_id: binary_sensor.example_should_export
+        state: "on"
+      - condition: template
+        value_template: "{{ as_timestamp(state_attr('binary_sensor.example_should_export', 'export_until'), 0) > as_timestamp(now()) }}"
+    then:
+      - condition: state
+        entity_id: switch.example_force_discharge
+        state: "off"
+      - action: switch.turn_on
+        target:
+          entity_id: switch.example_force_discharge
+    else:
+      - condition: state
+        entity_id: switch.example_force_discharge
+        state: "on"
+      - action: switch.turn_off
+        target:
+          entity_id: switch.example_force_discharge
+mode: restart

@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.0.0
+
+- Replace the three export scenarios with a single schedule governed by a configurable limit on additional unplanned imports. The default is 10% across the forecast.
+- Label chart windows with expected delivery and show caps, import severity and the no-export comparison separately.
+- Replay the original schedule and a no-export baseline with measured consumption and solar after the forecast ends.
+- Replace scenario API fields with a time-limited export signal and risk metrics. Upgrade the app before Energy Excess 0.3 and migrate old automation triggers.
+
 ## v1.7.0
 
 - Set export targets independently for each window while carrying forward simulated charge and grid use. An earlier export can proceed if the battery recovers before an unrelated shortfall.

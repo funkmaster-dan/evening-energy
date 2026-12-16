@@ -292,8 +292,8 @@ async def save_config(body:dict):
         settings=next_settings;settings.save()
         return settings.public()
     next_forecaster=Forecaster()
-    if settings.model_dump(exclude={'reserve_kwh'})==next_settings.model_dump(exclude={'reserve_kwh'}):
-        for name in ('load_cache','solar_cache','load_at','solar_at'):
+    if settings.model_dump(exclude={'reserve_kwh','import_risk_percent'})==next_settings.model_dump(exclude={'reserve_kwh','import_risk_percent'}):
+        for name in ('load_cache','solar_cache','load_at','solar_at','history_cache','history_at'):
             setattr(next_forecaster,name,getattr(forecaster,name))
     write_json('forecast',{})
     forecast={}
@@ -344,10 +344,26 @@ def current_forecast():
         status='Waiting for a current Home Assistant battery reading'
     if status:
         result['ready']=False
-        for key in ('excess_kwh','excess_percent','achievable_export_kwh','achievable_export_percent'):
-            result[key]={k:0 for k in ('low','middle','high')}
+        result.update(planned_export_kwh=0.,expected_export_kwh=0.,additional_import_probability=None)
         result['warnings']=[*result.get('warnings',[]),status+'. Export allowance is zero.']
         result['uncertainty']={**result.get('uncertainty',{}),'status':status}
+    window=result.get('planned_export_window')
+    result.update(should_export=False,export_until=None,peak_active=export_active(now.tz_convert(settings.timezone),settings))
+    if (result['ready'] and result['peak_active'] and window and result['expected_export_kwh']>0
+            and pd.Timestamp(window['start'])<=now<pd.Timestamp(window['end'])
+            and result['additional_import_probability']<=settings.import_risk_percent/100):
+        # Limit each command to this forecast's energy budget at full power.
+        # A new projection uses updated SoC and remaining window time.
+        issued=pd.Timestamp(result['updated_at'])
+        def headroom(reading):
+            stored=(reading['soc']-settings.minimum_soc)*settings.battery_capacity_kwh/100
+            return max(0.,stored-settings.reserve_kwh)*result['calibration']['discharge_efficiency']
+        power=settings.battery_discharge_limit_kw
+        until=min(pd.Timestamp(window['end']),pd.Timestamp(saved['valid_until']),
+                  issued+pd.Timedelta(minutes=settings.battery_interval_minutes+1),
+                  max(issued,pd.Timestamp(window['start']))+pd.Timedelta(hours=min(result['planned_export_kwh'],headroom(saved['live']))/power),
+                  pd.Timestamp(snapshot['updated_at'])+pd.Timedelta(hours=headroom(snapshot)/power))
+        result.update(should_export=bool(now<until),export_until=until.isoformat())
     return result
 
 @app.post('/api/training-window/{dataset_id}')

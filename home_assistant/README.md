@@ -1,21 +1,7 @@
-# Optional export automation
+# Home Assistant export control
 
-ToU Discharge Forecaster only reports forecasts. Battery control belongs in Home Assistant and requires a controller compatible with your inverter.
+Energy Excess 0.3 reads the risk-based forecast from the app. Configure the import risk limit, reserve, times and power in the app. Match the power and allowed hours to your controller.
 
-[Energy Excess](https://github.com/funkmaster-dan/ha-energy-excess) exposes stored battery excess and achievable ToU-window export as separate sensors. Install it through HACS using the forecasting app's URL.
+Adapt [the portal automation](portal_risk_forecast_automation.yaml) to your **Should export** binary sensor and force discharge switch. Keep the existing automation ID when replacing an older rule. Disable competing rules that control the same switch.
 
-For supported AlphaESS systems, the separate [AlphaESS Portal Export](https://github.com/funkmaster-dan/ha-alphaess-portal) integration provides a force-discharge switch and power, target SoC and duration controls. It creates no telemetry sensors.
-
-## Example: 6–9 pm export when excess is positive
-
-[portal_middle_forecast_automation.yaml](portal_middle_forecast_automation.yaml) is a minimal example:
-
-- Turn on between 18:00 and 21:00 when middle stored excess is above 0 kWh.
-- Turn off when excess reaches zero or at 21:00.
-- Resume if excess becomes positive again within the window.
-
-Use the discharge rate configured for the active export window. **Inverter maximum** follows the app's configured maximum discharge rate; scenarios change the safe energy allowance, not the window's rate. Scenarios use 12-hour day/night energy totals, and each scenario is checked over the full forecast period.
-
-Set the controller's discharge duration to **180 minutes** and choose power/SoC settings for your own battery. Update the entity IDs and times in the example to match your installation. It avoids repeatedly starting an already-on switch.
-
-The example uses **stored excess**, not the smaller achievable-export allowance. The app itself never sends a battery command.
+The example checks permission at startup, on sensor state changes and each minute. It turns forced discharge off outside the allowed hours or when advice is unavailable or expired. An offline Home Assistant cannot stop an already running inverter command. Set an appropriate timeout and minimum charge on the controller.

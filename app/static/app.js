@@ -1,9 +1,9 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-let config={},state={},setup={},powerSensors=[],socSensors=[],energySensors=[],selected=[],currentTab='dashboard',formLoaded=false,socPlan='middle',datesEdited=false;
+let config={},state={},setup={},powerSensors=[],socSensors=[],energySensors=[],selected=[],currentTab='dashboard',formLoaded=false,socPlan='recommended',datesEdited=false;
 const titles={dashboard:['Overview',''],datasets:['Models',''],settings:['Settings','']};
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);
-const planName=k=>({none:'No export',low:'Conservative',middle:'Middle',high:'Optimistic'}[k]);
+const planName=k=>({none:'No export',recommended:'Recommended'}[k]);
 
 const hasScenarioRange=()=>Boolean(state.forecast?.ready&&state.forecast?.soc_projections?.[socPlan]?.outcomes);
 const socLineKey=()=>'soc_point';
@@ -128,9 +128,9 @@ function chart(rows,series,{max=null,percent=false,band=null,hoursAxis=false,exp
  if(exportPeriods){for(let [key,color,height] of [['charging_window','#a9cce3',h-top-b],['peak_window','#f1ddb9',h-top-b],['battery_export_kw','#c28b3c',5]]){let first=null;for(let i=0;i<=rows.length;i++){let on=i<rows.length&&Number(rows[i][key])>0;if(on&&first===null)first=i;if(!on&&first!==null){let right=i<rows.length?eventX(i):w-r;out+=`<rect data-period="${key}" x="${eventX(first)}" y="${top}" width="${Math.max(1,right-eventX(first))}" height="${height}" fill="${color}" opacity="${height===5?'.9':'.25'}"/>`;first=null;}}}}
  for(const {centre,anchor,lane,win} of windowLabels){
   const labelY=top-9-lane*18;
-  out+=`<g class="window-label"><title>${windowTime(win.start)} – ${windowTime(win.end)} · ${fmt(win.requested_export_kwh,2)} kWh</title>
+  out+=`<g class="window-label"><title>${windowTime(win.start)} – ${windowTime(win.end)} · Expected export ${fmt(win.expected_export_kwh,2)} kWh</title>
    <path d="M${anchor},${labelY+3} L${centre},${top}" stroke="#bc8b45" fill="none"/>
-   <text x="${anchor}" y="${labelY}" text-anchor="middle" style="font-weight:600;fill:#855614">${fmt(win.requested_export_kwh,2)} kWh</text></g>`;
+   <text x="${anchor}" y="${labelY}" text-anchor="middle" style="font-weight:600;fill:#855614">${fmt(win.expected_export_kwh,2)} kWh</text></g>`;
  }
  if(threshold!=null)out+=`<line x1="${l}" x2="${w-r}" y1="${y(threshold)}" y2="${y(threshold)}" style="stroke:#b78a52;stroke-dasharray:5 4"/><text x="${w-r-4}" y="${y(threshold)-5}" text-anchor="end">Minimum ${threshold}%</text>`;
  if(reserve!=null)out+=`<line class="chart-reserve-line" x1="${l}" x2="${w-r}" y1="${y(reserve)}" y2="${y(reserve)}" style="stroke:#577a65;stroke-dasharray:7 4"/><text class="chart-reserve-label" x="${l+4}" y="${y(reserve)-5}" text-anchor="start">Reserve ${fmt(reserve,1)}%</text>`;
@@ -201,8 +201,8 @@ function forecastTotals(rows,horizon,metrics=[['Home use','load_point'],['Solar 
  return `<div class="chart-summary forecast-totals"><table aria-label="Cumulative forecast energy totals"><thead><tr><th scope="col">Forecast totals</th>${horizons.map(hours=>`<th scope="col">${hours} h</th>`).join('')}</tr></thead><tbody>${metrics.map(([label,key])=>`<tr><th scope="row">${esc(label.split(' (')[0])}${label.includes(' (')?`<small>${esc(label.split(' (')[1].slice(0,-1))}</small>`:''}</th>${horizons.map(hours=>`<td>${rows.length?fmt(total(key,hours)):'—'} <span class="energy-unit">kWh</span></td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
 function batteryReview(){
- const review=state.battery_outcomes,rows=review?.records||[],metrics=review?.plans?.[socPlan]||{};
- const labels={schedule_success:'All targets and limits met',delivered:'Window target met',reserve_breached:'Below reserve',minimum_reached:'Minimum charge reached',unexpected_import:'Chance of unplanned grid use'};
+ const review=state.battery_outcomes,rows=(review?.records||[]).filter(r=>r.plans[socPlan]),metrics=review?.plans?.[socPlan]||{};
+ const labels={replayed_extra:'Additional imports (fixed plan replay)',schedule_success:'All targets and limits met',delivered:'Window target met',reserve_breached:'Below reserve',minimum_reached:'Minimum charge reached',unexpected_import:'Chance of unplanned grid use'};
  const percent=v=>fmt(v*100,1)+'%';
  const value=(r,k,unit)=>!(k in r)?'Pending':r[k]==null?'Missing':fmt(r[k],2)+unit;
  const time=t=>new Date(t).toLocaleString('en-AU',{timeZone:config.timezone,day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -212,19 +212,19 @@ function batteryReview(){
   return `<tr><th>${time(r.start)}<small>Forecast made ${time(r.issued)} · ends ${time(r.horizon_end)}</small></th><td>${fmt(p.target_kwh,2)}</td><td>${fmt(p.expected_kwh,2)}</td><td>${value(r,'export_kwh','')}${p.delivered==null?'':p.delivered?' · met':' · short'}</td><td>${value(r,'lowest_soc','%')} / ${fmt(r.reserve_soc,1)}%${r.reserve_breached?' · below':''}</td><td>${value(r,'unexpected_import_kwh','')}</td></tr>`;
  }).join('');
  return `<details id="battery-review" ${$('#battery-review')?.open?'open':''}><summary>Past exports and reserve levels · ${rows.length} window${rows.length===1?'':'s'}</summary>
- <p>Each window uses the last valid forecast issued before it opened. Battery export is estimated from measured power after home use. Reserve and extra imports cover the full forecast. The external controller may have followed a different plan.</p>
- ${rates?`<div class="forecast-totals"><table><thead><tr><th>${planName(socPlan)} plan</th><th>Windows</th><th>Mean forecast</th><th>Observed rate</th></tr></thead><tbody>${rates}</tbody></table></div>`:''}
+ <p>Each window uses the last valid forecast issued before it opened. Battery export is estimated from measured power after home use. Reserve and extra imports cover the full forecast. Replay compares the original fixed plan with no export using measured home demand and solar. Actual control can differ and forecast periods overlap.</p>
+ ${rates?`<div class="forecast-totals"><table><thead><tr><th>${planName(socPlan)} plan</th><th>Windows</th><th>Mean forecast</th><th>Observed or replayed rate</th></tr></thead><tbody>${rates}</tbody></table></div>`:''}
  ${history?`<div class="forecast-totals"><table><thead><tr><th>Export window</th><th>Target (kWh)</th><th>Expected (kWh)</th><th>Estimated from readings (kWh)</th><th>Lowest / reserve</th><th>Extra import (kWh)</th></tr></thead><tbody>${history}</tbody></table></div><p>Rates exclude missing and pending readings. Only positive targets count toward delivery.</p>`:'<p>Waiting for a valid forecast just before an export window.</p>'}</details>`;
 }
 function batteryOutcomes(projection){
  const o=projection?.outcomes;
  if(!o||!state.forecast.ready)return '';
- const metrics=[['All targets and limits met',o.schedule_success_probability],['All exports without new or worse shortfalls',o.export_success_probability],['Below reserve',o.reserve_breach_probability],['Minimum charge reached',o.minimum_soc_probability],['Chance of unplanned grid use',o.unexpected_import_probability],['All exports delivered',o.export_delivery_probability]];
- const labels=metrics.filter(([,v])=>v!=null).map(([name,v])=>[name,fmt(100*v,1)+'%']);
+ const metrics=[['Additional unplanned imports caused by export',o.additional_import_probability],['Any unplanned grid use',o.unexpected_import_probability],['Below reserve',o.reserve_breach_probability],['Minimum charge reached',o.minimum_soc_probability],['All export targets delivered',o.export_delivery_probability]];
+ const labels=metrics.filter(([,v])=>v!=null).map(([name,v])=>[name,fmt(100*v,2)+'%']);
+ labels.push(['Expected additional imports',fmt(o.expected_additional_import_kwh,3)+' kWh'],['Average when additional imports occur',fmt(o.conditional_additional_import_kwh,2)+' kWh']);
  if(o.expected_soc_at_next_charge!=null)labels.push(['Average charge at start of grid charging',fmt(o.expected_soc_at_next_charge,1)+'%']);
- const windows=projection.export_windows||[];
- const targets=windows.map(win=>`<div class="diagnostic"><span>${windowTime(win.start)} · ${fmt(win.requested_export_kwh,2)} kWh</span><strong>${win.success_probability==null?'No export':fmt(100*win.success_probability)+'%'}</strong></div>`).join('');
- return `<div id="battery-outcomes">${targets?'<h3>Chance of success by window</h3>'+targets:''}<h3>Full forecast</h3>${labels.map(([name,v])=>`<div class="diagnostic"><span>${name}</span><strong>${v}</strong></div>`).join('')}</div>`;
+ const targets=projection.export_windows.map(w=>`<tr><th>${windowTime(w.start)} – ${windowTime(w.end)}</th><td>${fmt(w.requested_export_kwh,2)}</td><td>${fmt(w.expected_export_kwh,2)}</td></tr>`).join('');
+ return `<div id="battery-outcomes">${targets?`<div class="forecast-totals"><table><thead><tr><th>Export window</th><th>Cap (kWh)</th><th>Expected (kWh)</th></tr></thead><tbody>${targets}</tbody></table></div>`:''}<h3>Full forecast</h3>${labels.map(([name,v])=>`<div class="diagnostic"><span>${name}</span><strong>${v}</strong></div>`).join('')}</div>`;
 }
 function batteryForecastTotals(projection,horizon,currentWindow){
  const rows=(projection?.forecast||[]).map(row=>({...row,
@@ -233,7 +233,7 @@ function batteryForecastTotals(projection,horizon,currentWindow){
  }));
  return `<div class="battery-forecast-footer"><div class="chart-summary battery-export-total"><span>Expected export for the ${currentWindow?'current':'next'} window</span><strong>${fmt(projection?.modeled_export_kwh)} <span class="energy-unit">kWh</span></strong></div>${forecastTotals(rows,horizon,[['Expected export','battery_export_kw'],['Grid use (during charging windows)','grid_import_charging_kw'],['Grid use (outside charging windows)','grid_import_outside_kw']])}</div>`;
 }
-function dashboard(){let f=state.forecast||{},live=state.live||{},rows=f.forecast||[],planned=f.achievable_export_kwh||{},excess=f.excess_kwh||{},metricScenario=socPlan==='none'?'middle':socPlan,selectedSurplus=excess[metricScenario],selectedExport=socPlan==='none'?0:planned[metricScenario],peak=f.peak_active,projection=f.soc_projections?.[socPlan],socRows=projection?.forecast||rows,planLabel=planName(socPlan);const forecastStart=rows[0]?.time;
+function dashboard(){let f=state.forecast||{},live=state.live||{},rows=f.forecast||[],selectedExport=socPlan==='none'?0:f.planned_export_kwh,peak=f.peak_active,projection=f.soc_projections?.[socPlan],socRows=projection?.forecast||rows,planLabel=planName(socPlan);const forecastStart=rows[0]?.time;
  const timeDomain=rows.length?[new Date(Date.parse(forecastStart)-24*3600000).toISOString(),new Date(Date.parse(rows.at(-1).time)+rows.at(-1).hours*3600000).toISOString()]:null;
  const actualRows=(f.actual_history||[]).filter(r=>Date.parse(r.time)>=Date.parse(timeDomain?.[0])&&Date.parse(r.time)<=Date.parse(forecastStart));
  const anchor={soc_actual:f.live?.soc??live.soc};
@@ -241,43 +241,39 @@ function dashboard(){let f=state.forecast||{},live=state.live||{},rows=f.forecas
  const batteryRows=socRows.length?[...actualRows.filter(r=>!r.power_only),{time:forecastStart,...anchor,soc_scenario_low:anchor.soc_actual,soc_scenario_high:anchor.soc_actual,soc_point:anchor.soc_actual,peak_window:false,battery_export_kw:0},...socRows.map(r=>({...r,interval_start:Date.parse(r.time),time:new Date(Date.parse(r.time)+r.hours*3600000).toISOString()}))]:socRows;
  const horizon=f.horizon_hours||config.horizon_hours;
  const period=f.planned_export_window;
- const rate=projection?.export_windows?.[0]?.success_probability;
- const base=state.forecast?.soc_projections?.none?.outcomes;
- const baselineRisk=projection?.baseline_feasible===false&&base;
-
-
+ const risk=projection?.outcomes?.additional_import_probability;
  const when=period?`${peak?'Current':'Next'} export window · ${peak?'Now':windowTime(period.start)} – ${windowTime(period.end)}`:'No export window in this forecast';
  const note=!f.ready?(!config.token_configured?'Connect to Home Assistant in Settings to get started.':f.warnings?.length?'Check the forecast warnings below.':'Waiting for the first forecast…')
-  :!period?when:socPlan==='none'?'No export selected. See how much charge you could keep.'
-  :baselineRisk?`${selectedExport===0?'No export is planned for this window. ':''}Even without export, ${fmt(100*(1-base.schedule_success_probability))}% of simulations dip below reserve or exceed grid limits within ${horizon} hours. See plan risks below.`
-  :selectedExport===0?'No export is planned for this window.':'';
+  :!period?when:socPlan==='none'?'Comparison only. Home Assistant still uses the recommended plan.'
+  :selectedExport===0?'No export recommended for this window.':'';
  const restorePlanFocus=document.activeElement?.id==='soc-export-plan';
  const open=new Set($$('#dashboard details[open]').map(el=>el.id));
  $('#dashboard').innerHTML=jobsHTML()+`
  <article class="export-card" id="achievable-export">
   <div class="export-top">
-   <div><h2>Planned battery export</h2>
+   <div><h2>${socPlan==='none'?'No export baseline':'Recommended export cap'}</h2>
     <div class="amount">${fmt(f.ready&&period?selectedExport:null,2)} <span>kWh</span></div>
     ${f.ready&&period?`<div>${when}</div>`:''}
    </div>
-   <div class="plan-info"><label>Export plan<select id="soc-export-plan">
-    ${['low','middle','high','none'].map(v=>`<option value="${v}" ${socPlan===v?'selected':''}>${planName(v)}${v==='none'?'':' · '+({low:90,middle:50,high:10}[v])+'% target'}</option>`).join('')}
+   <div class="plan-info"><label>Compare forecasts<select id="soc-export-plan">
+    ${['recommended','none'].map(v=>`<option value="${v}" ${socPlan===v?'selected':''}>${planName(v)}</option>`).join('')}
    </select></label>
-   ${f.ready&&rate!=null?`<div>In <strong>${fmt(rate*100)}%</strong> of simulations, the battery met this window’s target without causing or worsening a shortfall.</div>`:''}
+   ${f.ready&&risk!=null?`<div>Additional import risk over ${horizon} h<br><strong>${fmt(risk*100,2)}%</strong> simulated · ${fmt(f.import_risk_percent,2)}% limit</div>`:''}
    </div>
   </div>
   ${note?`<p class="plan-note">${esc(note)}</p>`:''}
+  ${f.ready&&period&&socPlan==='recommended'?`<p>Expected export this window <strong>${fmt(f.expected_export_kwh,2)} kWh</strong> · ${f.should_export?'Export now':'Hold now'}</p>`:''}
   <details id="plan-help"><summary>How this plan works</summary>
-   <p>Conservative aims for success in 90% of simulations, Middle in 50% and Optimistic in 10%. A lower target can allow more export, with a higher risk of falling short.</p>
-   <p>We apply the target separately to each window. Each simulation carries forward the charge left after earlier exports. We then check whether this window’s export can be delivered without causing or worsening a shortfall. If a shortfall is already expected, charge must recover to the level it would have reached without this export before the shortfall starts.</p>
-   <p>The chance of meeting every target and limit across the whole forecast can be lower. See Plan risks and energy totals for that figure. Spare energy is what’s left after home use, minimum charge and reserve. Time, battery losses and power limits can reduce what reaches the grid. Your battery automation controls export. Changing this view only changes the forecast you see.</p>
+   <p>Set your risk limit in Settings → Charging and export schedules. We compare schedules across the whole forecast and choose the one with the highest expected battery export within that limit.</p>
+   <p>Risk is the share of simulations where exporting adds more than 0.01 kWh of unplanned imports compared with the same weather and home use without export. Scheduled imports within your allowance are excluded. These estimates are unverified in live use.</p>
+   <p>Home use takes priority and export stops at the reserve. The cap can exceed expected delivery. Later windows are provisional. Comparing forecasts here leaves the Home Assistant recommendation unchanged.</p>
   </details>
  </article>
  <div class="metrics">
-  ${[['Battery charge',live.soc,'%',1],['Home power use',live.load_kw,'kW',2],['Solar power',live.solar_kw,'kW',2],['Spare energy'+(socPlan==='none'?' (Middle)':''),f.ready?selectedSurplus:null,'kWh',1]].map(([name,value,unit,d],index)=>`<div class="metric" ${index===3?'id="peak-surplus"':''}><div class="label">${name}</div><div class="value">${fmt(value,d)} <span class="unit">${unit}</span></div></div>`).join('')}
+  ${[['Battery charge',live.soc,'%',1],['Home power use',live.load_kw,'kW',2],['Solar power',live.solar_kw,'kW',2],['Expected export · '+horizon+' h',f.ready?projection?.total_modeled_export_kwh:null,'kWh',1]].map(([name,value,unit,d],index)=>`<div class="metric" ${index===3?'id="peak-surplus"':''}><div class="label">${name}</div><div class="value">${fmt(value,d)} <span class="unit">${unit}</span></div></div>`).join('')}
  </div>
  <article class="panel"><div class="chart-head"><h2>Battery charge forecast</h2><span class="badge">Next ${horizon} hours</span></div>
-${legend([[socLineLabel(),colors.soc],[hasScenarioRange()?'Middle 80% of forecasts':'Range unavailable','#d9e5ca'],['Grid charging window','#a9cce3'],['Export window','#f1ddb9'],['Planned export','#c28b3c']])}
+${legend([[socLineLabel(),colors.soc],[hasScenarioRange()?'Middle 80% of forecasts':'Range unavailable','#d9e5ca'],['Grid charging window','#a9cce3'],['Export window','#f1ddb9'],['Expected export','#c28b3c']])}
 ${chart(batteryRows,[{key:'soc_actual',color:colors.soc},{key:socLineKey(),color:colors.soc}],{max:100,percent:true,band:hasScenarioRange()?['soc_scenario_low','soc_scenario_high']:null,exportPeriods:true,windows:f.ready?(projection?.export_windows||[]):[],threshold:config.minimum_soc,reserve:config.reserve_kwh>0?Math.min(100,config.minimum_soc+100*config.reserve_kwh/config.battery_capacity_kwh):null,id:'forecast-soc',timeDomain,forecastStart,hover:'forecast'})}
 <details id="risks"><summary>Plan risks and energy totals</summary>
  ${batteryOutcomes(projection)}

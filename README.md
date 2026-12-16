@@ -1,113 +1,101 @@
 # ToU Discharge Forecaster
 
-**Plan battery exports for each tariff window and see how much charge you’re likely to have left.**
+How much battery energy can you sell during a peak tariff window without buying it back later? Set the chance of extra grid imports you’re willing to accept. The forecaster compares export schedules over the next **24–72 hours** and recommends the one that delivers the most energy on average within that limit.
 
-[![Latest release](https://img.shields.io/github/v/release/funkmaster-dan/evening-energy)](https://github.com/funkmaster-dan/evening-energy/releases)
-[![MIT license](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+It runs on your own server, learns from Home Assistant history and uses Open-Meteo weather forecasts. You can use it for planning alone or send the recommendation to a [Home Assistant automation](#use-the-recommendation-in-home-assistant).
 
-A self-hosted web app for homes with solar, a battery, and time-of-use tariffs. It learns from Home Assistant history and uses Open-Meteo weather forecasts to project home consumption, solar production, and battery charge for the next **24–72 hours**. Your battery controller or Home Assistant automation handles charging and export.
+[Install](#install-with-docker-compose) · [Set the risk limit](#choose-your-import-risk) · [Check results](#check-how-the-plan-performed) · [Releases](https://github.com/funkmaster-dan/evening-energy/releases)
 
-![Overview with planned kWh above each export window, battery charge, home power use, solar power and temperature](docs/images/dashboard.png)
+![Live forecast showing the recommended cap, expected battery export in each evening window, and predicted home demand and solar production](docs/images/dashboard.png)
 
-*Screenshots show actual readings and results from one live installation.*
+*The screenshots show real forecasts from one installation. The numbers above each export window are expected deliveries to the grid.*
 
-## Get started
+## Upgrading to 2.0
 
-You’ll need Docker Compose, a reachable Home Assistant instance with recorded sensor history, and internet access for weather data.
+**The old Conservative, Middle and Optimistic plans and their API fields have been removed.** Disable automations that start forced discharge from a scenario sensor before upgrading. Confirm that forced discharge is off. Update the app first, then install [Energy Excess 0.3](https://github.com/funkmaster-dan/ha-energy-excess/releases/tag/v0.3.0). Replace the old trigger with **Should export** and check the stop conditions before enabling control.
 
-```bash
+For an existing Git checkout on the main branch, run `git pull --ff-only` and `docker compose up -d --build` from the project directory. Existing installations start with a 10% risk limit. Review it in Settings.
+
+## Install with Docker Compose
+
+You’ll need a Home Assistant instance with recorded power and battery history, a host with Docker Compose, and internet access for weather data.
+
+```sh
 git clone https://github.com/funkmaster-dan/evening-energy.git
 cd evening-energy
 docker compose up -d --build
 ```
 
-1. Open [the app on port 8099](http://localhost:8099). Under **Settings → Home Assistant**, enter the URL and a long-lived access token. Save your changes and select **Test saved connection**.
-2. Under **Live sensor data**, choose home power, solar output, signed battery power and battery charge. Check the sensor status after saving.
-3. Set the location, time zone, battery limits and reserve. Under **Solar array**, choose one sensor per panel group or a combined solar-only sensor. Match **Charging and export schedules** to your battery automation.
-4. Open **Models**. Select **Update all models** to train and use successful models automatically. To review each model first, select **Manage**, choose training and testing dates, then select **Prepare readings → Train new model → Use new model**.
+Open [the web app](http://localhost:8099) on the Docker host or use the host’s address on port 8099. Keep it on a trusted private network. The app has no sign-in. Its `./data` directory contains credentials, readings, settings and trained models.
 
-Keep the app on a trusted private network. It has no sign-in. The mounted `./data` directory stores your Home Assistant token, settings and models.
+1. **Connect Home Assistant.** In Settings, enter a URL reachable from the container and a long-lived access token. Save and select **Test saved connection**.
+2. **Choose readings.** Under **Live sensor data**, select home consumption, solar production, signed battery power and state of charge. Use whole-home consumption, excluding battery charging. Check sensor units and availability.
+3. **Describe the system.** Set location, time zone and forecast length. Enter usable battery capacity, charge and discharge limits, minimum charge and extra reserve. Use a combined solar sensor or configure individual panel groups.
+4. **Enter your tariff windows.** Set allowed grid charging and battery export times. Match the controller’s power settings. The grid allowance covers both household use and battery charging during each charging window.
+5. **Train the models.** Open **Models → Update all models**. Check that consumption, solar and battery models are in use. The planner waits for compatible models and a fresh battery reading before issuing advice.
 
-## Read the forecast
+## Choose your import risk
 
-Choose an **Export plan** on Overview. This changes the forecast you see. Your battery controller or Home Assistant automation decides what the battery does.
+Open **Settings → Charging and export schedules**. Set **Maximum risk of additional unplanned imports** and save. A lower percentage can reduce the amount offered for export.
 
-| Plan | Success target for each window |
+![Charging and export settings with a percentage risk limit, grid allowance and evening export window](docs/images/risk-settings.png)
+
+At the default **10%**, up to one in ten simulated futures may experience extra unplanned imports because of the entire schedule. Each simulation runs twice with the same household demand, sunlight and starting charge. One run follows the proposed schedule and the other has no discretionary export.
+
+For example, if both runs need 1 kWh from the grid overnight, exporting added nothing. If the export run needs 1.4 kWh, the increase is 0.4 kWh. The planner sums positive increases beyond scheduled allowances. Later savings cannot cancel earlier increases. A path counts against the limit when the sum exceeds 0.01 kWh.
+
+The planner tries balanced schedules and schedules that favour earlier or later windows. It adjusts caps in 0.01 kWh steps and chooses the best feasible result it finds. It optimises expected kWh, assumes you have already chosen the profitable hours and can miss a better allocation.
+
+**The percentage is a simulation estimate.** Even a 0% limit cannot guarantee zero extra imports in practice. Forecast errors, controller delays and repeated changes to the schedule can all affect the outcome.
+
+## Read the recommendation
+
+| Display | How to use it |
 | --- | --- |
-| Conservative | At least 90% of simulations |
-| Middle | At least 50% |
-| Optimistic | At least 10% |
-| No export | Shows how the battery would perform without planned exports |
+| Recommended export cap | Upper limit for the current or next window. Household demand takes priority. |
+| Expected export | Average battery energy delivered to the grid across the simulations. This is the value shown on the chart. |
+| Export now / Hold now | Current recommendation. A future window can have a positive cap while the current signal is off. |
+| Additional import risk | Chance that the schedule increases unplanned imports over the full forecast. |
+| Any unplanned grid use | Includes imports that would have happened even with no export. |
 
-**Planned battery export** is the target for the current or next window. **Spare energy** is stored energy above forecast home needs and reserve. Battery losses, power limits and time remaining can reduce how much of that energy reaches the grid.
+The charge line shows the median at each point. Shading covers the middle 80% of simulations at that time. Household demand can use the extra reserve. The simulator stops discretionary export at the reserve.
 
-The battery chart labels each export window in kWh. The line shows median charge, and the shading covers the middle 80% of simulated charge levels at each point in time. Expand **Plan risks and energy totals** to see the chance of meeting each target and the average energy the simulations actually delivered.
+Select **No export** to compare battery trajectories. This changes only the display. Expand **Plan risks and energy totals** to see the schedule and how large additional imports could be when they occur.
 
-![Export targets and success rates by window, full forecast risks and cumulative energy totals](docs/images/battery-projection.png)
+![Window caps beside expected export, with whole-forecast import probabilities and energy totals](docs/images/battery-projection.png)
 
-### Why tomorrow can still have an export target
+## Use the recommendation in Home Assistant
 
-Each simulation carries forward the battery charge and grid use left by earlier exports. If tonight’s export falls short but the battery recharges tomorrow, tomorrow’s window can still meet its own target.
+Install [Energy Excess](https://github.com/funkmaster-dan/ha-energy-excess) and point it at the app. Use **Should export** for control. A positive energy forecast alone can refer to tomorrow.
 
-For each window, the planner compares two forecasts with identical home use, solar production and earlier exports. Only one includes the proposed export. It counts as a success if the battery delivers the target without creating or worsening a reserve or grid shortfall. Before and during any existing shortfall, the charge must catch up to the level it would have reached without that export.
+The [example automation](home_assistant/README.md) checks the tariff window and stops forced discharge when advice expires or becomes unavailable. Adapt the entity IDs and hours to your installation. The app issues advice. Your battery controller executes it.
 
-**Full forecast** asks a stricter question. Did the battery deliver every target, keep its reserve and stay within grid allowances for the entire forecast? That probability can be much lower than the chance of success in any single window.
+### HTTP API
 
-### Check past export windows
-
-Open **Past exports and reserve levels** below the battery chart to compare simulated probabilities with observed rates for the selected plan. The app saves the last ready forecast still valid at the start of each export window, up to 30 windows. Tracking starts with new forecasts. The same history is available at `GET /api/battery-outcomes`.
-
-After each window closes, the app estimates battery export from local Home Assistant power samples, excluding solar surplus and discharge used at home. Only positive targets count toward delivery. When the full forecast ends, it compares the lowest measured charge with the original reserve and checks imports against the original charging allowances. The combined result requires meeting every scheduled target within the delivery tolerance and respecting reserve and import limits. Extra export in one window cannot cover a shortfall in another. Rates exclude pending readings and gaps longer than five minutes or three polling intervals, whichever is longer. Overlapping forecasts share observations. The app cannot tell which plan the external controller followed, so these comparisons describe observed operation and cannot establish what would have happened under a different plan.
-
-## Keep models current
-
-![Model status, last training times and controls for managing individual models](docs/images/models.png)
-
-On **Models**, select **Update all models** for a one-time run. It refreshes history and activates each successful model in turn, even if scheduled training is off. The app skips models waiting for review. A failure leaves that model active and the run continues. Successful runs count toward the next scheduled training date.
-
-Enable **Update automatically** for any model to prepare fresh data, train, and activate successful results on a daily, weekly, or monthly schedule. Consumption and solar support rolling and growing history windows. Training runs one model at a time, and a new model waiting for review pauses that model’s schedule.
-
-Select **Manage** to compare predictions with measured readings. **Understanding accuracy** explains the error measures.
-
-![Current home consumption model compared with actual readings over the test period](docs/images/calibration.png)
-
-### Battery calibration
-
-Battery calibration uses uninterrupted charging and discharging sessions to estimate efficiency. When power varies enough, it also estimates standby loss. Compare the new model with the current one over 6, 12 and 24 hours. If efficiency reaches its physical limit, check the usable capacity and whether the power sensor measures the AC side of the inverter.
-
-<details>
-<summary>How consumption and solar models learn from history</summary>
-
-
-The Models page shows data coverage and compares forecasts against recorded readings. Consumption and solar train on local sensor history paired with [ERA5 reanalysis](https://open-meteo.com/en/docs/historical-weather-api). Solar also trains on archived weather forecasts with their lead times. Forecasts for the same measured hour share the weight of one extra training example.
-
-**Train new model** and scheduled training automatically compare three LightGBM configurations for each solar bank or combined array. They use up to two chronological periods to select the settings, tree counts and mean or median forecast. A later period estimates daylight corrections for 0–24, 24–48 and 48–72 hours. Where fewer than 24 distinct daylight hours are available, the model uses a pooled correction when possible.
-
-A separate period checks whether applying none, half or all of the point correction gives the best energy and hourly accuracy. Without enough separate evidence, the point correction stays off. The P10, P50 and P90 corrections are independent of that choice. The selected model is refitted on the training history and assessed on separate validation dates. No model settings are required.
-
-Consumption compares the last 6 and 24 hours of settled usage with typical usage at the same local hours on weekdays or weekends. For each forecast hour it also uses the preceding 24 hours of average temperature and accumulated heating and cooling demand below 18 °C and above 24 °C. Model selection gives the period from export start to the next charge window the same weight as the 24-hour forecast, three times that of each longer horizon.
-
-</details>
-
-<details>
-<summary>Compare solar forecasting methods from the command line</summary>
-
-To compare solar point forecasts on prepared datasets, run `docker compose exec -T evening-energy python -m scripts.forecast_experiment solar-residual`. Add `--models solar-east` to limit the run to one dataset. The command refits the current LightGBM pipeline, a scaled tilted-irradiance model and the same physical model with LightGBM predicting its remaining error. Each uses its own daylight bias correction from earlier issued forecasts. No candidate or active model is changed.
-
-The private JSON output reports daylight power errors and daily, 24, 48 and 72-hour energy errors on identical held-out forecasts. A relative score below 1 favours the alternative. Positive bias means overprediction. Paired intervals estimate the change in absolute error by issue day, accounting for overlapping forecasts in blocks.
-
-</details>
-
-## Use the results in Home Assistant
-
-Install [Energy Excess](https://github.com/funkmaster-dan/ha-energy-excess) through HACS to expose battery excess and achievable export as sensors. Use them in dashboards or in your own [export automation](home_assistant/README.md). Custom integrations can read `GET /api/excess` for allowances and readiness, or `GET /api/forecast` for the full forecast.
-
-The forecast API reports three probabilities under `soc_projections.<plan>`. Use `low` for Conservative, `middle` for Middle, `high` for Optimistic or `none` for No export.
-
-| Field | What counts as success |
+| Read endpoint | Data |
 | --- | --- |
-| `export_windows[].success_probability` | This window delivers its target without creating or worsening a shortfall. A zero target returns `null`. |
-| `outcomes.export_success_probability` | All exports are delivered without creating or worsening a shortfall compared with no export. |
-| `outcomes.schedule_success_probability` | Every target and limit is met, including limits that would have been missed even without export. |
+| `/api/excess` | `ready`, `should_export`, `export_until`, `valid_until`, `planned_export_kwh`, `expected_export_kwh` and risk |
+| `/api/forecast` | Full trajectories, `export_windows` and `outcomes` under `soc_projections.recommended` and `soc_projections.none` |
+| `/api/battery-outcomes` | Captured plans, subsequent measurements and replay summaries |
 
-[Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+`import_risk_percent` uses 0–100. `additional_import_probability` uses 0–1. Treat a failed request, missing permission, or either deadline passing as a stop condition. Refresh the signal while discharging.
+
+## Check how the plan performed
+
+Open **Past exports and reserve levels** on Overview. The app keeps up to 30 windows, using the last valid forecast before each begins. It estimates battery export from measured power when the window closes. Reserve and import comparisons wait for the full forecast to finish.
+
+The replay applies the original fixed schedule to measured consumption and solar, then runs the same battery model without export. This helps separate extra imports from grid use the home would have needed anyway. A controller that follows refreshed advice can behave differently. Rates exclude missing or pending readings, and overlapping forecasts share observations.
+
+## Maintain the models
+
+![Models page with active household, solar and battery models and automatic update status](docs/images/models.png)
+
+**Update all models** trains one model at a time and activates successful updates. A model awaiting manual review is skipped. Under **Manage**, enable daily, weekly or monthly updates, or use **Prepare readings → Train new model → Use new model** to review changes yourself.
+
+Consumption and solar models learn from recorded readings and weather history. The app checks forecasts against held-out readings. Battery calibration estimates charging and discharging efficiency from uninterrupted sessions and estimates standby loss when there is enough variation in power.
+
+<img src="docs/images/calibration.png" width="560" alt="Home consumption model compared with measured power over its test period">
+
+If the forecast looks wrong, check the sensor history, time zone, power units, battery capacity and charging schedule first. Model error charts cover individual forecasts. The replay above is the place to assess the export decision.
+
+[Changelog](CHANGELOG.md) · [MIT licence](LICENSE)

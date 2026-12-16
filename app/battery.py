@@ -27,7 +27,7 @@ def window_day(t,w):
 IMPORT_TOLERANCE_KWH=.01
 RESERVE_TOLERANCE_SOC=.001
 DELIVERY_TOLERANCE_KWH=.001
-POLICY='monte-carlo-battery-v5'
+POLICY='import-risk-v1'
 
 
 def export_mask(settings,rows,cutoff=None):
@@ -170,28 +170,57 @@ def confident_amount(amounts,confidence):
     return float(np.partition(amounts,-required)[-required])
 
 
-def plan_exports(settings,rows,net,soc,eta_c,eta_d,usage,confidence,standby_kw=0.):
-    """Size each window against the same paths with only earlier exports enabled."""
-    schedules={key:{} for key in confidence}
-    probabilities={key:{} for key in confidence}
-    for period in export_periods(settings,rows):
-        start=period[0]
-        maximum=sum(rows[i]['hours']*export_rate(pd.Timestamp(rows[i]['time']).tz_convert(settings.timezone),settings) for i in period)
-        limits={}
-        for key,schedule in schedules.items():
-            prefix=tuple(schedule.values())
-            if prefix not in limits:
-                # Keep the actual charge, grid usage and delivery on each path.
-                # An earlier missed target must not count against this window.
-                base,imports,prior=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
-                    export_schedule=schedule,standby_kw=standby_kw)
-                check=recovery_check(settings,rows,base,imports)
-                def feasible(amount):
-                    candidate,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
-                        export_schedule={**schedule,start:amount},standby_kw=standby_kw)
-                    return check(candidate,outside)&(delivered-prior>=amount-DELIVERY_TOLERANCE_KWH)
-                limits[prefix]=path_limits(len(net),maximum,feasible)
-            amount=confident_amount(limits[prefix],confidence[key])
-            schedule[start]=amount
-            probabilities[key][start]=float((limits[prefix]>=amount).mean()) if amount else None
-    return schedules,probabilities
+def additional_imports(outside,baseline,hours):
+    """Never offset an extra import with a saving at another time."""
+    return np.maximum(0,outside-baseline) @ hours
+
+
+def plan_exports(settings,rows,net,soc,eta_c,eta_d,usage,baseline,standby_kw=0.):
+    """Search complete schedules against a single budget of affected paths.
+
+    Try balanced, earliest-first and latest-first allocations. Refine each
+    window while keeping the rest fixed. This is a bounded heuristic.
+    """
+    periods=export_periods(settings,rows)
+    if not periods:return {}
+    starts=[p[0] for p in periods]
+    hours=np.array([r['hours'] for r in rows])
+    caps=np.array([int(100*sum(hours[i]*export_rate(pd.Timestamp(rows[i]['time']).tz_convert(settings.timezone),settings)
+                               for i in p)+1e-7) for p in periods])
+    budget=int(len(net)*settings.import_risk_percent/100+1e-9)
+    zero=np.zeros_like(caps)
+    best=zero
+    best_score=(0.,0.,0)
+    cache={}
+    def evaluate(target):
+        nonlocal best,best_score
+        key=tuple(target)
+        if key not in cache:
+            _,outside,delivered=simulate_paths(settings,rows,net,soc,eta_c,eta_d,usage,
+                export_schedule=dict(zip(starts,target/100)),standby_kw=standby_kw)
+            extra=additional_imports(outside,baseline,hours)
+            ok=np.count_nonzero(extra>IMPORT_TOLERANCE_KWH)<=budget
+            score=(round(float(delivered.mean()),8),-float(extra.mean()),-int(target.sum()))
+            if ok and score>best_score:
+                best,best_score=target,score
+            cache[key]=ok
+        return cache[key]
+
+    def expand(origin,limit):
+        left,right=0,int(max(limit-origin))
+        if not right or evaluate(limit):return limit
+        scale=right
+        while left+1<right:
+            mid=(left+right)//2
+            if evaluate(origin+(limit-origin)*mid//scale):left=mid
+            else:right=mid
+        return origin+(limit-origin)*left//scale
+
+    balanced=expand(zero,caps)
+    if len(starts)>1 and np.any(balanced!=caps):
+        for target,order in [(balanced,range(len(starts))),(zero,range(len(starts))),(zero,reversed(range(len(starts))))]:
+            for i in order:
+                limit=target.copy()
+                limit[i]=caps[i]
+                target=expand(target,limit)
+    return dict(zip(starts,(best/100).tolist()))

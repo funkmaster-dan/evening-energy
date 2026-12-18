@@ -360,7 +360,6 @@ def current_forecast():
             return max(0.,stored-settings.reserve_kwh)*result['calibration']['discharge_efficiency']
         power=settings.battery_discharge_limit_kw
         until=min(pd.Timestamp(window['end']),pd.Timestamp(saved['valid_until']),
-                  issued+pd.Timedelta(minutes=settings.battery_interval_minutes+1),
                   max(issued,pd.Timestamp(window['start']))+pd.Timedelta(hours=min(result['planned_export_kwh'],headroom(saved['live']))/power),
                   pd.Timestamp(snapshot['updated_at'])+pd.Timedelta(hours=headroom(snapshot)/power))
         result.update(should_export=bool(now<until),export_until=until.isoformat())
